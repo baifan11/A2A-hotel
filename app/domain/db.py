@@ -17,6 +17,7 @@ from app.domain.pricing import compute_weekend_adjusted_price
 
 DEMO_SEED = 20261126
 INVENTORY_HORIZON_DAYS = 45  # covers 30-day check-in window + up to 14-night stay
+PRICE_UPGRADE = "weekend_round_half_up_v1"
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS rooms (
@@ -43,6 +44,15 @@ CREATE TABLE IF NOT EXISTS daily_room_status (
     held_until TEXT,
     PRIMARY KEY (room_id, date),
     FOREIGN KEY (room_id) REFERENCES rooms(room_id)
+);
+
+CREATE TABLE IF NOT EXISTS app_migrations (name TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS pending_price_upgrades (
+    room_id TEXT NOT NULL,
+    date TEXT NOT NULL,
+    old_price INTEGER NOT NULL,
+    new_price INTEGER NOT NULL,
+    PRIMARY KEY (room_id, date)
 );
 
 CREATE INDEX IF NOT EXISTS idx_daily_status_date ON daily_room_status(date, status);
@@ -224,6 +234,30 @@ class Database:
                     conn.execute(
                         "ALTER TABLE agent_sessions ADD COLUMN visited_stages_json TEXT NOT NULL DEFAULT '[]'"
                     )
+                    # Old databases only retained the highest stage. Rebuild
+                    # stages supported by successful logs; a failed-only row's
+                    # old default DISCOVERY is not evidence of discovery.
+                    for session in conn.execute("SELECT session_id, funnel_stage FROM agent_sessions").fetchall():
+                        visited: set[str] = set()
+                        for log in conn.execute(
+                            "SELECT capability FROM call_logs WHERE session_id=? AND status='success' AND error_code IS NULL",
+                            (session["session_id"],),
+                        ).fetchall():
+                            capability = str(log["capability"])
+                            if capability.startswith("discovery_"):
+                                visited.add("DISCOVERY")
+                            elif capability == "get_hotel_info":
+                                visited.add("INQUIRY")
+                            elif capability == "check_availability_and_quote":
+                                visited.add("QUOTE")
+                            elif capability in ("create_reservation", "manage_reservation"):
+                                visited.add("RESERVATION")
+                        if session["funnel_stage"] in ("PAYMENT", "COMPLETED"):
+                            visited.add(str(session["funnel_stage"]))
+                        conn.execute(
+                            "UPDATE agent_sessions SET visited_stages_json=? WHERE session_id=?",
+                            (json.dumps(sorted(visited)), session["session_id"]),
+                        )
             finally:
                 conn.close()
 
@@ -235,25 +269,72 @@ class Database:
             if not row or int(row["cnt"]) == 0:
                 self.reset_demo_data(today)
                 return True
+        self._upgrade_legacy_prices(today)
         self.ensure_inventory_window(today)
         return False
 
+    def _upgrade_legacy_prices(self, today: date) -> None:
+        """Once only, correct recognizable legacy rounding without altering transactions."""
+        with self.write_tx() as conn:
+            if conn.execute("SELECT 1 FROM app_migrations WHERE name=?", (PRICE_UPGRADE,)).fetchone():
+                return
+            rows = conn.execute(
+                "SELECT d.room_id, d.date, d.status, d.reservation_id, d.daily_price, r.base_price "
+                "FROM daily_room_status d JOIN rooms r ON r.room_id=d.room_id WHERE d.date>=?",
+                (today.isoformat(),),
+            ).fetchall()
+            for row in rows:
+                day = date.fromisoformat(str(row["date"]))
+                base = int(row["base_price"])
+                old = int(round(base * 1.15)) if day.weekday() in (4, 5) else base
+                new = compute_daily_price(base, day)
+                if old == new or int(row["daily_price"]) != old:
+                    continue
+                key = (str(row["room_id"]), str(row["date"]))
+                if row["status"] in ("AVAILABLE", "MAINTENANCE") and row["reservation_id"] is None:
+                    conn.execute(
+                        "UPDATE daily_room_status SET daily_price=? WHERE room_id=? AND date=?",
+                        (new, *key),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO pending_price_upgrades VALUES (?, ?, ?, ?)",
+                        (*key, old, new),
+                    )
+            conn.execute("INSERT INTO app_migrations(name) VALUES (?)", (PRICE_UPGRADE,))
+
     def ensure_inventory_window(self, today: date, seed: int = DEMO_SEED) -> int:
-        """Roll forward missing daily_room_status rows through today + 44 days without touching existing rows."""
+        """Roll forward inventory and complete deferred upgrades only after rooms are released."""
         target_end = today + timedelta(days=INVENTORY_HORIZON_DAYS - 1)
         target_end_str = target_end.isoformat()
-        with self.read_conn() as conn:
-            row = conn.execute("SELECT MAX(date) AS max_d FROM daily_room_status").fetchone()
-            if row and row["max_d"] and str(row["max_d"]) >= target_end_str:
-                return 0
-
+        today_str = today.isoformat()
         added = 0
         with self.write_tx() as conn:
+            pending = conn.execute(
+                "SELECT p.* FROM pending_price_upgrades p JOIN daily_room_status d "
+                "ON p.room_id=d.room_id AND p.date=d.date "
+                "WHERE p.date>=? AND d.status IN ('AVAILABLE', 'MAINTENANCE') AND d.reservation_id IS NULL",
+                (today_str,),
+            ).fetchall()
+            for row in pending:
+                conn.execute(
+                    "UPDATE daily_room_status SET daily_price=? WHERE room_id=? AND date=? AND daily_price=?",
+                    (row["new_price"], row["room_id"], row["date"], row["old_price"]),
+                )
+                conn.execute(
+                    "DELETE FROM pending_price_upgrades WHERE room_id=? AND date=?",
+                    (row["room_id"], row["date"]),
+                )
+
+            max_row = conn.execute("SELECT MAX(date) AS max_d FROM daily_room_status").fetchone()
+            if max_row and max_row["max_d"] and str(max_row["max_d"]) >= target_end_str:
+                return 0
+
             existing_dates = {
                 str(r["date"])
                 for r in conn.execute(
                     "SELECT DISTINCT date FROM daily_room_status WHERE date >= ?",
-                    (today.isoformat(),),
+                    (today_str,),
                 ).fetchall()
             }
             rows_to_insert: list[tuple[str, str, str, int, None, None]] = []
@@ -306,6 +387,7 @@ class Database:
                 "payment_challenges",
                 "reservations",
                 "quotes",
+                "pending_price_upgrades",
                 "daily_room_status",
                 "rooms",
             ):
@@ -386,6 +468,7 @@ class Database:
                 """,
                 status_rows,
             )
+            conn.execute("INSERT OR IGNORE INTO app_migrations(name) VALUES (?)", (PRICE_UPGRADE,))
 
         return {
             "reset_date": today.isoformat(),

@@ -373,3 +373,70 @@ def test_exact_half_up_rounding_and_rolling_window_and_idempotency(env):
     with ThreadPoolExecutor(max_workers=5) as pool:
         cards = list(pool.map(lambda _: engine.create_reservation(direct_req, CTX), range(5)))
     assert len({c.order_id for c in cards}) == 1
+
+
+def test_legacy_upgrade_preserves_orders_and_runtime_price_changes(env):
+    engine, clock, db = env
+    saturday = next_weekday(clock.today(), 5)
+    next_saturday = saturday + timedelta(days=7)
+    historic = saturday - timedelta(days=7)
+    with db.write_tx() as conn:
+        conn.execute("UPDATE daily_room_status SET status='BOOKED' WHERE date=? AND room_id IN (SELECT room_id FROM rooms WHERE room_type='TWIN')", (saturday.isoformat(),))
+        conn.execute(
+            "UPDATE daily_room_status SET status='AVAILABLE', daily_price=747 WHERE room_id='601' AND date IN (?, ?)",
+            (saturday.isoformat(), next_saturday.isoformat()),
+        )
+        conn.execute("INSERT INTO daily_room_status VALUES ('601', ?, 'BOOKED', 747, NULL, NULL)", (historic.isoformat(),))
+    legacy_quote = quote(engine, saturday, room_type="TWIN")
+    old_card = book(engine, legacy_quote)
+    assert old_card.total_amount == 747 and old_card.assigned_rooms[0].room_id == "601"
+    with db.write_tx() as conn:
+        # The immediately preceding release had neither migration table.
+        conn.execute("DROP TABLE app_migrations")
+        conn.execute("DROP TABLE pending_price_upgrades")
+        conn.execute("ALTER TABLE reservations DROP COLUMN request_fingerprint")
+        conn.execute("ALTER TABLE agent_sessions DROP COLUMN visited_stages_json")
+        before = dict(conn.execute("SELECT * FROM reservations WHERE order_id=?", (old_card.order_id,)).fetchone())
+        quote_before = tuple(conn.execute("SELECT * FROM quotes WHERE quote_id=?", (legacy_quote.quote_id,)).fetchone())
+    assert not db.ensure_seeded(clock.today())
+    with db.read_conn() as conn:
+        assert conn.execute("SELECT daily_price FROM daily_room_status WHERE room_id='601' AND date=?", (next_saturday.isoformat(),)).fetchone()[0] == 748
+        assert conn.execute("SELECT daily_price FROM daily_room_status WHERE room_id='601' AND date=?", (saturday.isoformat(),)).fetchone()[0] == 747
+        assert conn.execute("SELECT daily_price FROM daily_room_status WHERE room_id='601' AND date=?", (historic.isoformat(),)).fetchone()[0] == 747
+        upgraded = dict(conn.execute("SELECT * FROM reservations WHERE order_id=?", (old_card.order_id,)).fetchone())
+        assert all(upgraded[key] == value for key, value in before.items())
+        assert tuple(conn.execute("SELECT * FROM quotes WHERE quote_id=?", (legacy_quote.quote_id,)).fetchone()) == quote_before
+
+    # Once the old hold is released, its future inventory is corrected, while
+    # deliberate later price changes survive every subsequent rolling-window call.
+    engine.cancel_reservation(old_card.order_id, "13800138000", CTX)
+    db.ensure_inventory_window(clock.today())
+    upgraded_quote = quote(engine, saturday, room_type="TWIN")
+    assert upgraded_quote.exact_matches[0].rooms[0].room_id == "601"
+    assert upgraded_quote.exact_matches[0].total == 748
+    assert book(engine, upgraded_quote, phone="13800138001").total_amount == 748
+    with db.write_tx() as conn:
+        assert conn.execute("SELECT daily_price FROM daily_room_status WHERE room_id='601' AND date=?", (saturday.isoformat(),)).fetchone()[0] == 748
+        assert conn.execute("SELECT total_amount FROM reservations WHERE order_id=?", (old_card.order_id,)).fetchone()[0] == 747
+        conn.execute("UPDATE daily_room_status SET daily_price=799 WHERE room_id='601' AND date=?", (next_saturday.isoformat(),))
+    db.ensure_seeded(clock.today())
+    db.ensure_inventory_window(clock.today())
+    with db.read_conn() as conn:
+        assert conn.execute("SELECT daily_price FROM daily_room_status WHERE room_id='601' AND date=?", (next_saturday.isoformat(),)).fetchone()[0] == 799
+
+
+def test_midnight_quote_uses_shanghai_day(env):
+    engine, clock, db = env
+    clock.set(datetime(2026, 11, 26, 23, 58))
+    today_day = clock.today()
+    with db.write_tx() as conn:
+        conn.execute(
+            "UPDATE daily_room_status SET status='AVAILABLE' WHERE room_id='505' AND date=?",
+            (today_day.isoformat(),),
+        )
+    q_late = quote(engine, today_day, room_type="KING")
+    assert q_late.exact_matches
+    clock.set(datetime.fromisoformat("2026-11-26T16:02:00+00:00"))  # 00:02 in Shanghai
+    error(ErrorCode.OUT_OF_BOOKING_WINDOW, book, engine, q_late)
+    tomorrow = quote(engine, clock.today(), room_type="KING")
+    assert book(engine, tomorrow).check_in == clock.today().isoformat()

@@ -10,6 +10,7 @@ from typing import Any
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 
 from app.domain.catalog import HOTEL_NAME, HOTEL_PROFILE
@@ -26,6 +27,7 @@ from app.domain.contracts import (
     RequestContext,
     ReservationCard,
 )
+from app.domain.telemetry import redact_phones
 from app.protocols.context import DEFAULT_TRUSTED_PROXIES, SlidingWindowRateLimiter
 
 
@@ -97,9 +99,10 @@ def _build_mcp_context(
     )
 
 
-def _format_hotel_error(exc: HotelError) -> ValueError:
-    payload = json.dumps(exc.to_dict(), ensure_ascii=False)
-    return ValueError(f"[{exc.code.value}] {exc.message}。建议：{exc.hint} | {payload}")
+def _format_hotel_error(exc: HotelError) -> ToolError:
+    payload = json.dumps(redact_phones(exc.to_dict()), ensure_ascii=False)
+    summary = str(redact_phones(f"[{exc.code.value}] {exc.message}。建议：{exc.hint}"))
+    return ToolError(f"{summary} | {payload}")
 
 
 def build_mcp_server(

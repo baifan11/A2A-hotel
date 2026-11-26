@@ -10,9 +10,10 @@ import json
 import re
 import threading
 from collections.abc import AsyncIterator
+from datetime import datetime
 from typing import Any
 
-from app.clock import Clock
+from app.clock import SHANGHAI_TZ, Clock
 from app.domain.contracts import FUNNEL_ORDER, FunnelStage, RequestContext, mask_phone
 from app.domain.db import Database
 
@@ -23,6 +24,10 @@ SENSITIVE_KEY_TOKENS = ("phone", "pay_token", "admin_token", "api_key", "secret"
 
 def redact_phones(value: Any, *, key_hint: str = "") -> Any:
     lower_key = key_hint.lower()
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        number = str(int(value)) if isinstance(value, float) and value.is_integer() else str(value)
+        if PHONE_RE.fullmatch(number) or "phone" in lower_key:
+            return mask_phone(number)
     if isinstance(value, str):
         if any(tok in lower_key for tok in ("pay_token", "admin_token", "api_key", "secret")):
             return "***REDACTED***"
@@ -110,12 +115,25 @@ def _parse_visited(raw: Any, fallback_stage: str | None = None) -> set[str]:
         try:
             loaded = json.loads(raw)
             if isinstance(loaded, list):
-                visited.update(str(x) for x in loaded)
+                visited.update(str(x) for x in loaded if str(x) != "NONE")
+                return visited
         except json.JSONDecodeError:
             pass
-    if not visited and fallback_stage:
+    if not visited and fallback_stage and fallback_stage != "NONE":
         visited.add(fallback_stage)
     return visited
+
+
+def _highest_stage(visited: set[str]) -> str:
+    return max((stage for stage in visited if stage in FUNNEL_ORDER), key=FUNNEL_ORDER.__getitem__, default="NONE")
+
+
+def _normalize_session(row: Any) -> dict[str, Any]:
+    session = dict(row)
+    session["funnel_stage"] = _highest_stage(
+        _parse_visited(session.get("visited_stages_json"), str(session.get("funnel_stage") or ""))
+    )
+    return session
 
 
 class ObservabilityStore:
@@ -140,8 +158,8 @@ class ObservabilityStore:
         ts = self.clock.now().isoformat(timespec="seconds")
         masked_req = json.dumps(redact_phones(request_payload), ensure_ascii=False)
         masked_summary = str(redact_phones(response_summary))
-        stage = funnel_stage.value if funnel_stage else FunnelStage.DISCOVERY.value
-        succeeded = error_code is None
+        stage = funnel_stage.value if funnel_stage else "NONE"
+        succeeded = status == "success" and error_code is None
 
         with self.db.write_tx() as conn:
             existing = conn.execute(
@@ -152,6 +170,7 @@ class ObservabilityStore:
 
             if existing is None:
                 visited = [stage] if (succeeded and funnel_stage is not None) else []
+                initial_stage = stage if (succeeded and funnel_stage is not None) else "NONE"
                 conn.execute(
                     """
                     INSERT INTO agent_sessions (
@@ -168,19 +187,20 @@ class ObservabilityStore:
                         ctx.channel_src,
                         ts,
                         ts,
-                        stage,
+                        initial_stage,
                         json.dumps(visited),
                         1 if cancelled else 0,
-                        1 if error_code else 0,
+                        0 if succeeded else 1,
                     ),
                 )
             else:
                 prev_stage = str(existing["funnel_stage"])
                 visited_set = _parse_visited(existing["visited_stages_json"], prev_stage)
+                prev_stage = _highest_stage(visited_set)
                 if succeeded and funnel_stage is not None:
                     visited_set.add(stage)
-                prev_rank = FUNNEL_ORDER.get(prev_stage, 1)
-                new_rank = FUNNEL_ORDER.get(stage, 1)
+                prev_rank = FUNNEL_ORDER.get(prev_stage, 0)
+                new_rank = FUNNEL_ORDER.get(stage, 0)
                 final_stage = (
                     stage if (succeeded and new_rank > prev_rank) else prev_stage
                 )
@@ -213,7 +233,7 @@ class ObservabilityStore:
                         final_agent,
                         final_ver,
                         1 if cancelled else 0,
-                        1 if error_code else 0,
+                        0 if succeeded else 1,
                         ctx.session_id,
                     ),
                 )
@@ -258,8 +278,9 @@ class ObservabilityStore:
                 return
             prev_stage = str(row["funnel_stage"])
             visited_set = _parse_visited(row["visited_stages_json"], prev_stage)
+            prev_stage = _highest_stage(visited_set)
             visited_set.add(stage.value)
-            prev_rank = FUNNEL_ORDER.get(prev_stage, 1)
+            prev_rank = FUNNEL_ORDER.get(prev_stage, 0)
             new_rank = FUNNEL_ORDER.get(stage.value, 1)
             final_stage = stage.value if new_rank > prev_rank else prev_stage
             conn.execute(
@@ -314,7 +335,7 @@ class ObservabilityStore:
                 f"SELECT * FROM agent_sessions {where} ORDER BY last_seen DESC{limit_sql}",
                 params,
             ).fetchall()
-        return [dict(r) for r in rows]
+        return [_normalize_session(row) for row in rows]
 
     def get_funnel(
         self,
@@ -366,13 +387,34 @@ class ObservabilityStore:
                 (session_id,),
             ).fetchall()
         return {
-            "session": dict(sess),
+            "session": _normalize_session(sess),
             "logs": [dict(r) for r in logs],
             "concierge_messages": [dict(m) for m in messages],
         }
 
+    def _session_avg_latency_map(self) -> dict[str, int]:
+        with self.db.read_conn() as conn:
+            rows = conn.execute(
+                "SELECT session_id, AVG(latency_ms) AS avg_ms FROM call_logs GROUP BY session_id"
+            ).fetchall()
+        return {str(r["session_id"]): int(round(float(r["avg_ms"] or 0))) for r in rows}
+
+    @staticmethod
+    def _session_duration_sec(first_seen: str, last_seen: str) -> int:
+        try:
+            start = datetime.fromisoformat(first_seen)
+            end = datetime.fromisoformat(last_seen)
+            if start.tzinfo is None:
+                start = start.replace(tzinfo=SHANGHAI_TZ)
+            if end.tzinfo is None:
+                end = end.replace(tzinfo=SHANGHAI_TZ)
+            return max(0, int((end - start).total_seconds()))
+        except (ValueError, TypeError):
+            return 0
+
     def export_report_csv(self) -> str:
         sessions = self.list_sessions(limit=None)
+        avg_lat = self._session_avg_latency_map()
         buf = io.StringIO()
         writer = csv.writer(buf)
         writer.writerow(
@@ -385,6 +427,8 @@ class ObservabilityStore:
                 "call_count",
                 "error_count",
                 "cancelled_count",
+                "duration_sec",
+                "avg_latency_ms",
                 "human_interventions",
                 "first_seen",
                 "last_seen",
@@ -392,9 +436,10 @@ class ObservabilityStore:
             ]
         )
         for s in sessions:
+            sid = str(s["session_id"])
             writer.writerow(
                 [
-                    _safe_csv_cell(s["session_id"]),
+                    _safe_csv_cell(sid),
                     _safe_csv_cell(s["agent_name"]),
                     _safe_csv_cell(s["protocol"]),
                     _safe_csv_cell(s["channel_src"] or ""),
@@ -402,6 +447,8 @@ class ObservabilityStore:
                     s["call_count"],
                     s["error_count"],
                     s["cancelled_count"],
+                    self._session_duration_sec(str(s["first_seen"]), str(s["last_seen"])),
+                    avg_lat.get(sid, 0),
                     s["human_interventions"],
                     s["first_seen"],
                     s["last_seen"],
@@ -413,6 +460,7 @@ class ObservabilityStore:
     def export_report_markdown(self) -> str:
         funnel = self.get_funnel()
         sessions = self.list_sessions(limit=None)
+        avg_lat = self._session_avg_latency_map()
         lines = [
             f"# 云栖精品设计酒店 Agent 接入验证报告（{self.clock.now().strftime('%Y-%m-%d %H:%M')}）",
             "",
@@ -422,14 +470,17 @@ class ObservabilityStore:
             f"- 含取消会话：{funnel['cancelled_sessions']} ｜ 总调用：{funnel['total_calls']} ｜ 出错：{funnel['total_errors']}（出错率 {funnel['error_rate']*100:.1f}%）",
             "",
             "## 会话明细",
-            "| 会话 ID | 接入方 | 协议 | 渠道 | 当前阶段 | 调用/出错 | 人工介入 | 备注 |",
-            "|---|---|---|---|---|---|---|---|",
+            "| 会话 ID | 接入方 | 协议 | 渠道 | 当前阶段 | 调用/出错 | 会话耗时(s) | 均响应(ms) | 人工介入 | 备注 |",
+            "|---|---|---|---|---|---|---|---|---|---|",
         ]
         for s in sessions:
+            sid = str(s["session_id"])
+            dur = self._session_duration_sec(str(s["first_seen"]), str(s["last_seen"]))
             lines.append(
-                f"| {_safe_md_cell(s['session_id'])} | {_safe_md_cell(s['agent_name'])} | "
+                f"| {_safe_md_cell(sid)} | {_safe_md_cell(s['agent_name'])} | "
                 f"{_safe_md_cell(s['protocol'])} | {_safe_md_cell(s['channel_src'] or '-')} | "
                 f"{_safe_md_cell(s['funnel_stage'])} | {s['call_count']}/{s['error_count']} | "
-                f"{s['human_interventions']} | {_safe_md_cell(s['notes'] or '-')} |"
+                f"{dur} | {avg_lat.get(sid, 0)} | {s['human_interventions']} | "
+                f"{_safe_md_cell(s['notes'] or '-')} |"
             )
         return "\n".join(lines) + "\n"

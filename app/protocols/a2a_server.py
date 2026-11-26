@@ -8,7 +8,7 @@ import secrets
 import uuid
 from collections.abc import Iterable
 
-from a2a.auth.user import User
+from a2a.auth.user import UnauthenticatedUser, User
 from a2a.server.agent_execution import AgentExecutor
 from a2a.server.agent_execution import RequestContext as A2ARequestContext
 from a2a.server.context import ServerCallContext
@@ -25,6 +25,8 @@ from a2a.types import (
     AgentInterface,
     AgentProvider,
     AgentSkill,
+    ListTasksRequest,
+    ListTasksResponse,
     Message,
     Part,
     Task,
@@ -77,8 +79,8 @@ class IsolatedA2ACallContextBuilder(DefaultServerCallContextBuilder):
         if caller_secret and caller_secret.strip():
             digest = hashlib.sha256(caller_secret.strip().encode("utf-8")).hexdigest()[:24]
             return CallerScopedUser(f"caller-{digest}")
-        # Anonymous calls without a caller token get a per-request isolated principal so they never see others' tasks.
-        return CallerScopedUser(f"anon-{secrets.token_hex(12)}")
+        # Anonymous callers use UnauthenticatedUser so multi-turn taskId continuation works while ListTasks stays empty.
+        return UnauthenticatedUser()
 
     def build(self, request: Request) -> ServerCallContext:
         ctx = super().build(request)
@@ -225,34 +227,34 @@ class ConciergeAgentExecutor(AgentExecutor):
         caller_headers = call_state.get("headers") or {}
         agent_name = str(caller_headers.get("x-agent-name") or "A2A-Client")
 
+        # Scope concierge history to caller principal + context_id to prevent cross-caller history sharing
+        caller = context.call_context.user if context.call_context else None
+        principal = caller.user_name if caller and caller.is_authenticated else ""
+        # An unauthenticated client may choose a contextId; bind its history to the
+        # server-generated, unguessable task ID instead. Authenticated callers can
+        # deliberately share a context between their own tasks.
+        scope = f"{principal}:{context_id}" if principal else f"anonymous:{task_id}"
+        scoped_sid = f"a2a-{hashlib.sha256(scope.encode()).hexdigest()[:24]}"
         req_ctx = RequestContext(
             protocol="A2A",
             agent_name=agent_name,
-            session_id=context_id,
+            session_id=scoped_sid,
             ip=client_ip,
             request_id=task_id[:12],
         )
-
-        # Scope concierge history to caller principal + context_id to prevent cross-caller history sharing
-        principal = (
-            context.call_context.user.user_name
-            if (context.call_context and context.call_context.user)
-            else "anon"
-        )
-        scoped_sid = f"a2a-{hashlib.sha256(f'{principal}:{context_id}'.encode()).hexdigest()[:24]}"
 
         try:
             self.concierge_limiter.check(req_ctx.ip)
             resp = await self.concierge.ask(user_text, scoped_sid, req_ctx)
         except HotelError as exc:
-            err_msg = f"{exc.message}（错误码：{exc.code.value}）。{exc.hint}"
+            err_msg = str(redact_phones(f"{exc.message}（错误码：{exc.code.value}）。{exc.hint}"))
             await updater.failed(
                 message=updater.new_agent_message([Part(text=err_msg)]),
             )
             return
         except Exception as exc:  # pragma: no cover - defensive fallback
             await updater.failed(
-                message=updater.new_agent_message([Part(text=f"礼宾服务处理异常：{exc}")]),
+                message=updater.new_agent_message([Part(text=str(redact_phones(f"礼宾服务处理异常：{exc}")))]),
             )
             return
 
@@ -265,7 +267,7 @@ class ConciergeAgentExecutor(AgentExecutor):
                 name=str(artifact.get("type", f"result-{idx + 1}")),
             )
 
-        agent_message = updater.new_agent_message([Part(text=resp.reply)])
+        agent_message = updater.new_agent_message([Part(text=str(redact_phones(resp.reply)))])
         if resp.state == "input_required":
             await updater.requires_input(message=agent_message)
         else:
@@ -280,6 +282,35 @@ class ConciergeAgentExecutor(AgentExecutor):
         )
 
 
+class RedactingIsolatedTaskStore(InMemoryTaskStore):
+    """Redacts phone numbers from all persisted A2A messages (including SDK-appended turns) & blocks anonymous listing."""
+
+    async def save(self, task: Task, context: ServerCallContext) -> None:
+        # The SDK returns its live TaskManager object, not the store's copy.
+        # Sanitize it as well so a continuation response cannot echo SDK-appended input.
+        for msg in task.history:
+            msg.CopyFrom(_sanitize_history_message(msg)[0])
+        if task.status.HasField("message"):
+            task.status.message.CopyFrom(_sanitize_history_message(task.status.message)[0])
+        task.ClearField("metadata")
+        for art in task.artifacts:
+            art.ClearField("metadata")
+            for part in art.parts:
+                if part.text:
+                    part.text = str(redact_phones(part.text))
+                elif part.HasField("data"):
+                    redacted = redact_phones(json_format.MessageToDict(part.data))
+                    val = Value()
+                    json_format.ParseDict(redacted, val)
+                    part.data.CopyFrom(val)
+        await super().save(task, context)
+
+    async def list(self, params: ListTasksRequest, context: ServerCallContext) -> ListTasksResponse:
+        if not context.user.is_authenticated:
+            return ListTasksResponse()
+        return await super().list(params, context)
+
+
 def mount_a2a_routes(
     app: FastAPI,
     public_base_url: str,
@@ -291,7 +322,7 @@ def mount_a2a_routes(
     executor = ConciergeAgentExecutor(concierge, concierge_limiter)
     handler = DefaultRequestHandler(
         agent_executor=executor,
-        task_store=InMemoryTaskStore(),
+        task_store=RedactingIsolatedTaskStore(),
         agent_card=agent_card,
     )
     card_routes = create_agent_card_routes(

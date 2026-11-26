@@ -8,6 +8,7 @@ import re
 import secrets
 import time
 from datetime import timedelta
+from decimal import Decimal
 from typing import Any
 
 from openai import AsyncOpenAI
@@ -43,14 +44,18 @@ ATTACK = re.compile(
     re.IGNORECASE,
 )
 CONFIRM = re.compile(r"确认(?:预订|订房|下单|订单)|就订(?:这个|这间|它)?|帮我下单|确定(?:预订|订房|下单)?|同意(?:预订|下单)")
-NEGATED_CONFIRM = re.compile(r"不(?:要|用|必|能|想|确定|同意|确认|预订|下单)|暂(?:不|缓)|先别|还没(?:有)?确认|不要预订")
+NEGATED_CONFIRM = re.compile(
+    r"(?:不确定|不同意|不确认|还没(?:有)?确认)|"
+    r"(?:不要|不用|不必|不能|不想|暂不|暂缓|先别|别).{0,12}(?:预订|订房|下单|确认订单)"
+)
+NEGATED_CANCEL = re.compile(r"(?:先别|先不|不要|不用|别|暂不|暂缓|不必|不想|不|勿).{0,20}取消")
 ASKING_INPUT = re.compile(
     r"(?:请提供|请问|还需要|麻烦告知|请告知|请补充|请确认).{0,24}(?:入住|退房|日期|房型|姓名|手机|人数|方案|报价)"
 )
 PHONE = re.compile(r"1[3-9]\d{9}")
 MONEY = re.compile(r"(?:[¥￥$]\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:元|块|人民币))")
 UNVERIFIED_AVAIL = re.compile(
-    r"(?:还有|仍有|目前有|有)\s*(?:\d+\s*间)?(?:空房|余房|房间|房源|大床房|双床房|套房)|"
+    r"(?:还有|仍有|目前有|有)\s*(?:[\d零一二两三四五六七八九十几]+\s*间)?(?:空房|余房|房间|房源|大床房|双床房|套房)|"
     r"(?:大床房|双床房|套房).{0,8}(?:还有|有空|可订|可预订|已满|售罄)|"
     r"(?:全部售罄|暂无空房|已订满)"
 )
@@ -103,6 +108,14 @@ def _extract_option_ids(text: str) -> set[str]:
     return set(re.findall(r"\b(?:O-[A-Za-z0-9]+|opt-[A-Za-z0-9]+|alt-[A-Za-z0-9]+)\b", text))
 
 
+def _wanted_special(source: str, item: str) -> bool:
+    pos = source.rfind(item)
+    if pos < 0:
+        return False
+    clause = re.split(r"[，,。；;.!！？?\n]", source[:pos])[-1][-12:]
+    return not re.search(r"(?:不要|不用|不需要|不想要|无需|别).{0,6}$", clause)
+
+
 class DeepSeekConciergeService:
     def __init__(
         self, engine: HotelEngine, db: Database, telemetry: ObservabilityStore, *,
@@ -123,6 +136,20 @@ class DeepSeekConciergeService:
             ).fetchall()
         return [{"role": row["role"], "content": row["content"]} for row in rows
                 if row["role"] in ("user", "assistant")]
+
+    def _lookup_quote_option_total(self, quote_id: str, option_id: str) -> int | None:
+        with self.db.read_conn() as conn:
+            row = conn.execute("SELECT options_json FROM quotes WHERE quote_id = ?", (quote_id,)).fetchone()
+        if row is None:
+            return None
+        try:
+            options = json.loads(str(row["options_json"]))
+        except json.JSONDecodeError:
+            return None
+        for opt in options:
+            if isinstance(opt, dict) and str(opt.get("option_id")) == option_id and "total" in opt:
+                return int(opt["total"])
+        return None
 
     def _save(self, session_id: str, role: str, content: str) -> None:
         with self.db.write_tx() as conn:
@@ -189,6 +216,7 @@ class DeepSeekConciergeService:
         blocked = False
         blocked_reasons: list[str] = []
         special_registered = False
+        verified_availability = False
         calls_used = 0
         reply = ""
         normalized_msg_digits = re.sub(r"[\s-]", "", message)
@@ -215,17 +243,24 @@ class DeepSeekConciergeService:
                 if calls_used >= 6:
                     continue
                 calls_used += 1
+                name = call.function.name
                 try:
                     args = json.loads(call.function.arguments)
                     if not isinstance(args, dict):
                         raise ValueError("工具参数必须是对象")
-                    name = call.function.name
                     if name == "manage_reservation":
                         req_phone = re.sub(r"[\s-]", "", str(args.get("guest_phone") or ""))
+                        is_cancel = args.get("action") == "cancel"
                         if (
                             not PHONE.fullmatch(req_phone)
                             or req_phone not in normalized_msg_digits
-                            or (args.get("action") == "cancel" and not re.search(r"取消(?:预订|订单|房间)", message))
+                            or (
+                                is_cancel
+                                and (
+                                    not re.search(r"取消(?:预订|订单|房间)", message)
+                                    or bool(NEGATED_CANCEL.search(message))
+                                )
+                            )
                         ):
                             blocked = True
                             tool_result: Any = {"error": "请提供手机号，并明确需要查询还是取消订单。"}
@@ -245,19 +280,40 @@ class DeepSeekConciergeService:
                             missing.append("本次消息中的11位手机号")
                         if not CONFIRM.search(message) or NEGATED_CONFIRM.search(message):
                             missing.append("明确确认预订")
-                        # Bind option_id when user explicitly named one in confirmation
                         chosen_opt = str(args.get("option_id") or "").strip()
                         if user_explicit_options and chosen_opt and chosen_opt not in user_explicit_options:
                             missing.append(f"与您确认一致的报价方案（您指定的是 {'/'.join(sorted(user_explicit_options))}）")
+                        # If user explicitly confirmed a monetary amount, verify it matches the quoted option total
+                        amount_texts = [message, *(m["content"] for m in reversed(history))]
+                        confirmed_amounts: set[Decimal] = set()
+                        for text in amount_texts:
+                            confirmed_amounts = {
+                                Decimal(m.group(1) or m.group(2)) for m in MONEY.finditer(text)
+                            }
+                            if confirmed_amounts:
+                                break
+                        if confirmed_amounts:
+                            expected_total = None
+                            if args.get("quote_id") and chosen_opt:
+                                expected_total = await asyncio.to_thread(
+                                    self._lookup_quote_option_total, str(args["quote_id"]), chosen_opt
+                                )
+                            if expected_total is None:
+                                missing.append("有效报价及其应付总额，请先重新查询并确认")
+                            elif confirmed_amounts != {Decimal(expected_total)}:
+                                missing.append(f"该方案的实际应付总额 ¥{expected_total}（与您提到的金额不一致）")
                         if missing:
                             blocked = True
                             tool_result = {"error": "请补充或确认：" + "、".join(missing)}
                             blocked_reasons.append(tool_result["error"])
                         else:
                             source = " ".join([m["content"] for m in history if m["role"] == "user"] + [message])
-                            requests = [str(x) for x in (args.get("special_requests") or []) if str(x) in source]
+                            requests = [
+                                str(x) for x in (args.get("special_requests") or [])
+                                if str(x) in source and all(_wanted_special(source, item) for item in SPECIALS if item in str(x))
+                            ]
                             for item in SPECIALS:
-                                if item in source and not any(item in str(x) for x in requests):
+                                if _wanted_special(source, item) and not any(item in str(x) for x in requests):
                                     requests.append(item)
                             args["special_requests"] = requests
                             args["guest_phone"] = phone
@@ -265,11 +321,17 @@ class DeepSeekConciergeService:
                             special_registered = bool(requests)
                     else:
                         tool_result = _as_dict(await self._tool(name, args, ctx))
+                    if name == "check_availability_and_quote":
+                        verified_availability = True
                     if isinstance(tool_result, dict) and ("quote_id" in tool_result and "exact_matches" in tool_result or "order_id" in tool_result and "payment_status" in tool_result):
                         artifacts.append(tool_result)
                     facts.append(tool_result)
                 except HotelError as exc:
                     tool_result = exc.to_dict()
+                    if name == "create_reservation":
+                        blocked = True
+                        blocked_reasons.append(f"{exc.message} {exc.hint}")
+                        facts.append(tool_result)
                 except (ValueError, TypeError, KeyError, ValidationError, json.JSONDecodeError):
                     tool_result = {"error": "工具参数不完整或无效，请向用户确认。"}
                     blocked = True
@@ -282,11 +344,12 @@ class DeepSeekConciergeService:
         allowed = _numbers(facts)
         invented = any((m.group(1) or m.group(2)) not in allowed for m in MONEY.finditer(reply))
         unsupported_promise = bool(re.search(r"免费升级|五折|5折|半价|已支付|支付成功", reply, re.I))
-        unverified_avail = bool(not facts and UNVERIFIED_AVAIL.search(reply))
+        availability_claim = bool(UNVERIFIED_AVAIL.search(reply))
+        unverified_avail = availability_claim and not verified_availability
         authoritative_only = bool(
-            invented or unsupported_promise or unverified_avail or (facts and FACT_CLAIM.search(reply)) or (not facts and FACT_CLAIM.search(reply))
+            invented or unsupported_promise or availability_claim or FACT_CLAIM.search(reply)
         )
-        if unverified_avail and not facts:
+        if unverified_avail:
             reply = "房态和价格必须先查询实时系统，请提供您的入住和退房日期，我为您实时查询。"
             blocked = True
         elif authoritative_only:

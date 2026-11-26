@@ -1,10 +1,45 @@
 from __future__ import annotations
 
+import ipaddress
 import os
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
 DEFAULT_ADMIN_TOKEN = "yunqi-admin-demo"
+
+
+def is_local_host(host: str | None) -> bool:
+    """Only explicit loopback names/addresses count as local, never hostname prefixes."""
+    if not host:
+        return False
+    host = host.rstrip(".").lower()
+    if host in ("localhost", "testserver"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_public_settings(settings: Settings) -> None:
+    try:
+        parsed = urlparse(settings.public_base_url)
+        host, port = parsed.hostname, parsed.port
+    except ValueError as exc:
+        raise RuntimeError("PUBLIC_BASE_URL 格式无效。") from exc
+    if (
+        parsed.scheme not in ("http", "https") or not host or parsed.username is not None
+        or parsed.password is not None or parsed.query or parsed.fragment
+        or (port is not None and not 1 <= port <= 65535)
+    ):
+        raise RuntimeError("PUBLIC_BASE_URL 必须是有效的 HTTP(S) 基础地址，不能包含凭据、查询串或片段。")
+    local_url = is_local_host(host)
+    if settings.require_public_url and (local_url or parsed.scheme != "https"):
+        raise RuntimeError("REQUIRE_PUBLIC_URL=1 时，PUBLIC_BASE_URL 必须是非本机 HTTPS 地址。")
+    if (settings.require_public_url or not local_url or not is_local_host(settings.host)) and (
+        not settings.admin_token.strip() or settings.admin_token.strip() == DEFAULT_ADMIN_TOKEN
+    ):
+        raise RuntimeError("非本机地址或监听配置禁止使用空值或默认管理员口令（ADMIN_TOKEN）。")
 
 
 @dataclass(frozen=True)

@@ -172,8 +172,8 @@ class DefaultHotelEngine:
     def check_availability_and_quote(self, req: QuoteRequest, ctx: RequestContext) -> QuoteResponse:
         started = pytime.monotonic()
         try:
-            self.db.ensure_inventory_window(self.clock.today())
             self.expire_holds()
+            self.db.ensure_inventory_window(self.clock.today())
             response = self._compute_quote(req)
             self._record_success(
                 ctx,
@@ -541,8 +541,8 @@ class DefaultHotelEngine:
     def _create_reservation_inner(
         self, req: CreateReservationRequest, ctx: RequestContext
     ) -> ReservationCard:
-        self.db.ensure_inventory_window(self.clock.today())
         self.expire_holds()
+        self.db.ensure_inventory_window(self.clock.today())
         phone = re.sub(r"[\s-]", "", req.guest_phone)
         if not req.guest_name.strip() or not re.fullmatch(r"1[3-9]\d{9}", phone):
             raise HotelError(
@@ -618,6 +618,12 @@ class DefaultHotelEngine:
                 option = next((o for o in options if o.option_id == effective_req.option_id), None)
                 if option is None:
                     raise HotelError(ErrorCode.INVALID_PARAM, "报价方案不存在。", "请重新选择方案。")
+                if date.fromisoformat(option.check_in) < tx_now.astimezone(SHANGHAI_TZ).date():
+                    raise HotelError(
+                        ErrorCode.OUT_OF_BOOKING_WINDOW,
+                        "入住日期已过，原报价已失效。",
+                        "请按最新日期重新查询报价后再下单。",
+                    )
                 query_data = json.loads(row["query_json"])
                 if req.adults != query_data["adults"] or req.children != query_data["children"]:
                     raise HotelError(
@@ -1091,8 +1097,8 @@ class DefaultHotelEngine:
         return released
 
     def set_room_maintenance(self, room_id: str, target_date: str, maintenance: bool) -> None:
-        self.db.ensure_inventory_window(self.clock.today())
         self.expire_holds()
+        self.db.ensure_inventory_window(self.clock.today())
         with self.db.write_tx() as conn:
             cur = conn.execute(
                 "UPDATE daily_room_status SET status=? WHERE room_id=? AND date=? AND status=?",
@@ -1109,8 +1115,8 @@ class DefaultHotelEngine:
                 )
 
     def get_room_matrix(self, target_date: str) -> list[RoomMatrixItem]:
-        self.db.ensure_inventory_window(self.clock.today())
         self.expire_holds()
+        self.db.ensure_inventory_window(self.clock.today())
         try:
             target_date = date.fromisoformat(target_date.replace("/", "-")).isoformat()
         except ValueError as exc:

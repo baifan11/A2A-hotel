@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlparse
 from starlette.requests import Request
 
 from app.clock import Clock
-from app.config import Settings
+from app.config import Settings, is_local_host
 from app.domain.contracts import ErrorCode, HotelError, RequestContext
 from app.domain.telemetry import resolve_fallback_session_id
 
@@ -51,11 +51,7 @@ def extract_channel_src(request: Request) -> str | None:
 def resolve_public_base_url(request: Request, settings: Settings) -> str:
     """Use configured PUBLIC_BASE_URL when non-local; else infer from forwarded/Host headers."""
     configured = settings.public_base_url.rstrip("/")
-    if not (
-        configured.startswith("http://127.0.0.1")
-        or configured.startswith("http://localhost")
-        or configured.startswith("http://testserver")
-    ):
+    if not is_local_host(urlparse(configured).hostname):
         return configured
 
     proto = request.headers.get("x-forwarded-proto") or request.url.scheme

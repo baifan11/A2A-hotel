@@ -13,7 +13,7 @@ from fastapi.responses import JSONResponse
 
 from app.clock import Clock, SystemClock
 from app.concierge.agent import DeepSeekConciergeService
-from app.config import DEFAULT_ADMIN_TOKEN, Settings, load_settings
+from app.config import Settings, load_settings, validate_public_settings
 from app.domain.contracts import ConciergeService, ErrorCode, HotelEngine, HotelError
 from app.domain.db import Database
 from app.domain.engine import DefaultHotelEngine
@@ -39,20 +39,7 @@ def create_app(
     cfg = settings or load_settings()
     clk: Clock = clock or SystemClock()
 
-    if cfg.require_public_url:
-        if (
-            cfg.public_base_url.startswith("http://127.0.0.1")
-            or cfg.public_base_url.startswith("http://localhost")
-        ):
-            raise RuntimeError(
-                "REQUIRE_PUBLIC_URL=1 已启用，但 PUBLIC_BASE_URL 仍指向本机地址。"
-                "请先启动公网隧道（如 sh scripts/dev-tunnel.sh）并设置公网 HTTPS 地址。"
-            )
-        if not cfg.admin_token.strip() or cfg.admin_token.strip() == DEFAULT_ADMIN_TOKEN:
-            raise RuntimeError(
-                "REQUIRE_PUBLIC_URL=1 已启用，禁止使用空值或默认管理员口令（ADMIN_TOKEN）。"
-                "请设置高熵随机 ADMIN_TOKEN 后再对外暴露服务。"
-            )
+    validate_public_settings(cfg)
 
     database = db or Database(cfg.db_path)
     telemetry = ObservabilityStore(database, clk)

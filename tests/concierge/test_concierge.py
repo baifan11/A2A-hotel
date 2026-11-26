@@ -39,6 +39,7 @@ class FakeClient:
 class FakeEngine:
     def __init__(self) -> None:
         self.reservations: list[Any] = []
+        self.cancellations: list[str] = []
         self.quotes = 0
 
     def check_availability_and_quote(self, req: Any, ctx: Any) -> dict[str, Any]:
@@ -51,6 +52,10 @@ class FakeEngine:
 
     def get_hotel_info(self, category: str, ctx: Any) -> dict[str, Any]:
         return {"summary": "酒店信息"}
+
+    def cancel_reservation(self, order_id: str, phone: str, ctx: Any) -> dict[str, Any]:
+        self.cancellations.append(order_id)
+        return {"order_id": order_id, "order_status": "CANCELLED"}
 
 
 @pytest.fixture
@@ -223,3 +228,110 @@ async def test_session_isolation_confirmation_binding_and_unverified_avail(setup
     service.client = FakeClient([answer("请问您的入住和退房日期是哪天？")])
     r_ask = await service.ask("我想订房", None, CTX)
     assert r_ask.state == "input_required"
+
+    # R2 Fix #4a: Negated cancel ("先别取消订单") must be blocked
+    service.client = FakeClient(
+        [
+            answer(
+                calls=[
+                    call(
+                        "manage_reservation",
+                        {"action": "cancel", "order_id": "o1", "guest_phone": "13800138000"},
+                    )
+                ]
+            ),
+            answer("好的"),
+        ]
+    )
+    r_neg_cancel = await service.ask("先别取消订单 o1，我手机号 13800138000", None, CTX)
+    assert r_neg_cancel.state == "input_required"
+
+    # R2 Fix #4b: Chinese numeral unverified availability ("还有两间空房") blocked
+    service.client = FakeClient([answer("明天目前还有两间空房可供入住。")])
+    r_zh_avail = await service.ask("明天还有房吗？", None, CTX)
+    assert r_zh_avail.state == "input_required"
+
+    # R2 Fix #4c: User confirmed ¥580 but quoted option totals ¥590 -> blocked!
+    with service.db.write_tx() as conn:
+        conn.execute(
+            "INSERT INTO quotes VALUES (?, ?, ?, ?, ?)",
+            (
+                "Q-PRICE",
+                "2026-11-26T12:00:00+08:00",
+                "2026-11-26T12:10:00+08:00",
+                "{}",
+                json.dumps([{"option_id": "opt-1", "total": 590}]),
+            ),
+        )
+    service.client = FakeClient(
+        [
+            answer(
+                calls=[
+                    call(
+                        "create_reservation",
+                        {
+                            "quote_id": "Q-PRICE",
+                            "option_id": "opt-1",
+                            "guest_name": "张三",
+                            "guest_phone": "13800138000",
+                        },
+                    )
+                ]
+            ),
+            answer("好的"),
+        ]
+    )
+    r_price_mismatch = await service.ask("确认预订 opt-1 580元，张三 13800138000", None, CTX)
+    assert r_price_mismatch.state == "input_required"
+    assert not engine.reservations
+
+    # R2 Polish: Negated special request ("不要婴儿床") is NOT auto-added
+    service.client = FakeClient([answer(calls=[call("create_reservation", BOOK)]), answer("已下单")])
+    await service.ask("确认预订，张三 13800138000，不要婴儿床", None, CTX)
+    assert "婴儿床" not in engine.reservations[-1].special_requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message", ["先别取消订单", "不要取消订单", "这单不取消订单", "暂缓取消订单"])
+async def test_cancel_negation_and_unrelated_facts(setup: Any, message: str) -> None:
+    service, engine, _ = setup
+    args = {"action": "cancel", "order_id": "o1", "guest_phone": "13800138000"}
+    service.client = FakeClient([answer(calls=[call("manage_reservation", args)]), answer("好的")])
+    result = await service.ask(f"{message}，手机 13800138000", None, CTX)
+    assert result.state == "input_required"
+    assert not engine.cancellations
+    service.client = FakeClient([answer(calls=[call("get_hotel_info", {"category": "all"})]), answer("还有两间空房")])
+    result = await service.ask("明天还有房吗？", None, CTX)
+    assert result.state == "input_required" and "实时查询" in result.reply
+
+
+@pytest.mark.asyncio
+async def test_price_confirmation_uses_real_quote_and_latest_context(setup: Any) -> None:
+    service, engine, _ = setup
+    with service.db.write_tx() as conn:
+        conn.execute("INSERT INTO quotes VALUES (?, ?, ?, ?, ?)", (
+            "q-price", "2026-11-26T12:00:00+08:00", "2026-11-26T12:10:00+08:00",
+            "{}", json.dumps([{"option_id": "opt-1", "total": 590}]),
+        ))
+    args = {**BOOK, "quote_id": "q-price", "option_id": "opt-1"}
+    for msg in ("确认预订 opt-1 580元 张三 13800138000", "确认预订 opt-1 580元或590元 张三 13800138000"):
+        service.client = FakeClient([answer(calls=[call("create_reservation", args)]), answer("好的")])
+        assert (await service.ask(msg, None, CTX)).state == "input_required"
+    assert not engine.reservations
+    service.client = FakeClient([answer("请确认订单"), answer(calls=[call("create_reservation", args)]), answer("好的")])
+    await service.ask("之前说的是580元", "same-session", CTX)
+    assert (await service.ask("确认预订 opt-1 张三 13800138000", "same-session", CTX)).state == "input_required"
+    assert not engine.reservations
+    service.client = FakeClient([answer(calls=[call("create_reservation", args)]), answer("好的")])
+    result = await service.ask("确认预订 opt-1 590.00元 张三 13800138000，不要婴儿床", None, CTX)
+    assert result.artifacts and len(engine.reservations) == 1
+    assert "婴儿床" not in engine.reservations[0].special_requests
+
+
+@pytest.mark.asyncio
+async def test_price_confirmation_requires_lookup_for_direct_booking(setup: Any) -> None:
+    service, engine, _ = setup
+    args = {"check_in": "2026-12-01", "check_out": "2026-12-02", "room_type": "KING", "guest_name": "张三", "guest_phone": "13800138000"}
+    service.client = FakeClient([answer(calls=[call("create_reservation", args)]), answer("好的")])
+    result = await service.ask("确认预订580元 张三13800138000", None, CTX)
+    assert result.state == "input_required" and not engine.reservations
