@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{{ hotel.name }} · AI 助手直连预订</title>
+  <link rel="alternate" type="text/markdown" href="/llms.txt" />
+  <script type="application/ld+json">{{ schema_org_json | safe }}</script>
+  <style>
+    :root {
+      --bg: #f7f4ee;
+      --surface: #ffffff;
+      --text: #1f2328;
+      --muted: #5c6470;
+      --border: #e4ded3;
+      --accent: #8c5321;
+      --accent-bg: #f4eadb;
+      --ok: #1f7a4c;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      line-height: 1.65;
+    }
+    .wrap { max-width: 820px; margin: 0 auto; padding: 28px 18px 60px; }
+    .hero {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 26px 24px;
+      margin-bottom: 18px;
+    }
+    h1 { margin: 0 0 6px; font-size: 1.65rem; }
+    .tagline { margin: 0 0 14px; color: var(--muted); }
+    .meta-row { display: flex; flex-wrap: wrap; gap: 10px 18px; font-size: 0.92rem; color: var(--muted); }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 22px 24px;
+      margin-bottom: 18px;
+    }
+    .card h2 { margin: 0 0 10px; font-size: 1.15rem; }
+    .ai-box {
+      background: var(--accent-bg);
+      border: 1px solid #dcc5a4;
+      border-radius: 12px;
+      padding: 16px;
+    }
+    pre {
+      margin: 0;
+      white-space: pre-wrap;
+      word-break: break-all;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.88rem;
+      background: rgba(255,255,255,0.75);
+      padding: 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+    }
+    .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; align-items: center; }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 8px 16px;
+      border-radius: 8px;
+      border: 1px solid var(--accent);
+      background: var(--accent);
+      color: #fff;
+      font-size: 0.92rem;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+    }
+    .btn-ghost { background: var(--surface); color: var(--accent); }
+    .copied { color: var(--ok); font-size: 0.88rem; font-weight: 600; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+    .mini {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      background: #fcfbf8;
+    }
+    .mini h3 { margin: 0 0 4px; font-size: 0.98rem; }
+    .mini p { margin: 0; font-size: 0.88rem; color: var(--muted); }
+    .qr-row { display: flex; flex-wrap: wrap; gap: 18px; align-items: center; }
+    .qr-box { background: #fff; padding: 10px; border: 1px solid var(--border); border-radius: 10px; }
+    .links { display: flex; flex-wrap: wrap; gap: 8px 14px; font-size: 0.9rem; }
+    .links a { color: var(--accent); }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <section class="hero">
+      <h1>{{ hotel.name }}</h1>
+      <p class="tagline">{{ hotel.tagline }}</p>
+      <div class="meta-row">
+        <span>地址：{{ hotel.address }}</span>
+        <span>入住/退房：{{ hotel.check_in_time }} / {{ hotel.check_out_time }}</span>
+        <span>前台：{{ hotel.contact.phone }}</span>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>给你的 AI 助手（复制粘贴即可直接帮你订房）</h2>
+      <p style="margin-top:0;color:var(--muted);font-size:0.92rem;">
+        把下面这段话直接发给 WorkBuddy 或其他个人 AI 助手，它会自动读取酒店说明、查实时房态并为你报价；你只需最后打开支付链接确认。
+      </p>
+      <div class="ai-box">
+        <pre id="share-copy">{{ share_copy }}</pre>
+        <div class="actions">
+          <button type="button" class="btn" id="copy-share-btn">复制给 AI 助手</button>
+          <span id="copy-hint" class="copied" aria-live="polite"></span>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>房型与四大设施</h2>
+      <div class="grid" style="margin-bottom:14px;">
+        {% for rt in hotel.room_types %}
+        <div class="mini">
+          <h3>{{ rt.name }}（{{ rt.count }} 间）</h3>
+          <p>平日 {{ rt.weekday_price_range }} · 含 {{ rt.breakfast_included }} 份早餐</p>
+          <p style="margin-top:4px;">{{ rt.highlights }}</p>
+        </div>
+        {% endfor %}
+      </div>
+      <div class="grid">
+        <div class="mini"><h3>免费地下停车</h3><p>{{ hotel.amenities.parking.note }}</p></div>
+        <div class="mini"><h3>2F 免费健身房</h3><p>{{ hotel.amenities.gym.hours }} 开放，配跑步机与力量器械。</p></div>
+        <div class="mini"><h3>3F 自助洗衣房</h3><p>{{ hotel.amenities.laundry.hours }}，{{ hotel.amenities.laundry.details }}</p></div>
+        <div class="mini"><h3>1F 大堂吧</h3><p>{{ hotel.amenities.bar.hours }}，{{ hotel.amenities.bar.details }}</p></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>扫码分享与开发者接入</h2>
+      <div class="qr-row">
+        <div class="qr-box">{{ qr_svg | safe }}</div>
+        <div style="flex:1;min-width:220px;">
+          <p style="margin-top:0;color:var(--muted);font-size:0.9rem;">
+            支持零配置 HTTP、MCP（Streamable HTTP / SSE）、A2A 及 Skill 包直连。服务日期：{{ server_date }}（Asia/Shanghai）。
+          </p>
+          <div class="links">
+            <a href="/llms.txt">AI 操作手册 (/llms.txt)</a>
+            <a href="/llms-full.txt">完整事实 (/llms-full.txt)</a>
+            <a href="/docs">OpenAPI 文档</a>
+            <a href="/connect/workbuddy">WorkBuddy MCP 配置</a>
+            <a href="/.well-known/agent-card.json">A2A Agent Card</a>
+            <a href="/skill.zip">下载 Skill 包</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    document.getElementById('copy-share-btn').addEventListener('click', async function () {
+      const text = document.getElementById('share-copy').textContent;
+      const hint = document.getElementById('copy-hint');
+      try {
+        await navigator.clipboard.writeText(text);
+        hint.textContent = '已复制，打开常用 AI 助手粘贴发送即可';
+      } catch {
+        hint.textContent = '请手动选中上方文字复制';
+      }
+      setTimeout(() => { hint.textContent = ''; }, 3000);
+    });
+  </script>
+</body>
+</html>

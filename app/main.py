@@ -1,0 +1,148 @@
+"""FastAPI application entrypoint wiring Discovery, REST, MCP (Streamable HTTP + SSE), A2A & Web UI."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+
+from app.clock import Clock, SystemClock
+from app.concierge.agent import DeepSeekConciergeService
+from app.config import Settings, load_settings
+from app.domain.contracts import ConciergeService, HotelEngine, HotelError
+from app.domain.db import Database
+from app.domain.engine import DefaultHotelEngine
+from app.domain.telemetry import ObservabilityStore
+from app.protocols.a2a_server import mount_a2a_routes
+from app.protocols.context import SlidingWindowRateLimiter
+from app.protocols.discovery import create_discovery_router
+from app.protocols.mcp_server import create_mcp_apps
+from app.protocols.rest import create_rest_router
+from app.web.routes import create_web_router
+
+logger = logging.getLogger(__name__)
+
+
+def create_app(
+    *,
+    settings: Settings | None = None,
+    clock: Clock | None = None,
+    db: Database | None = None,
+    engine: HotelEngine | None = None,
+    concierge: ConciergeService | None = None,
+) -> FastAPI:
+    cfg = settings or load_settings()
+    clk: Clock = clock or SystemClock()
+
+    if cfg.require_public_url and (
+        cfg.public_base_url.startswith("http://127.0.0.1")
+        or cfg.public_base_url.startswith("http://localhost")
+    ):
+        raise RuntimeError(
+            "REQUIRE_PUBLIC_URL=1 已启用，但 PUBLIC_BASE_URL 仍指向本机地址。"
+            "请先启动公网隧道（如 sh scripts/dev-tunnel.sh）并设置公网 HTTPS 地址。"
+        )
+
+    database = db or Database(cfg.db_path)
+    telemetry = ObservabilityStore(database, clk)
+    hotel_engine: HotelEngine = engine or DefaultHotelEngine(
+        db=database,
+        telemetry=telemetry,
+        clock=clk,
+        public_base_url=cfg.public_base_url,
+    )
+    concierge_service: ConciergeService = concierge or DeepSeekConciergeService(
+        engine=hotel_engine,
+        db=database,
+        telemetry=telemetry,
+        api_key=cfg.deepseek_api_key,
+        base_url=cfg.deepseek_base_url,
+        model=cfg.deepseek_model,
+        clock=clk,
+    )
+
+    rest_limiter = SlidingWindowRateLimiter(cfg.rate_limit_rest_per_min, 60)
+    mcp_limiter = SlidingWindowRateLimiter(cfg.rate_limit_mcp_per_min, 60)
+    concierge_limiter = SlidingWindowRateLimiter(cfg.rate_limit_concierge_per_hour, 3600)
+
+    # Build MCP apps BEFORE lifespan so session_manager exists when lifespan runs
+    http_mcp, streamable_mcp_app, _sse_mcp, sse_mcp_app = create_mcp_apps(
+        hotel_engine, concierge_service, mcp_limiter, concierge_limiter
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        database.ensure_seeded(clk.today())
+        await asyncio.to_thread(hotel_engine.expire_holds)
+
+        stop_event = asyncio.Event()
+
+        async def _reap_loop() -> None:
+            while not stop_event.is_set():
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=20.0)
+                except TimeoutError:
+                    try:
+                        released = await asyncio.to_thread(hotel_engine.expire_holds)
+                        if released > 0:
+                            telemetry.broker.publish("holds_expired", {"count": released})
+                    except Exception:
+                        logger.exception("后台释放过期锁房失败")
+
+        reaper_task = asyncio.create_task(_reap_loop())
+        try:
+            async with http_mcp.session_manager.run():
+                yield
+        finally:
+            stop_event.set()
+            reaper_task.cancel()
+            try:
+                await reaper_task
+            except asyncio.CancelledError:
+                pass
+
+    app = FastAPI(
+        title="云栖精品设计酒店 · Agent 直连服务 API",
+        description="支持零配置 REST/OpenAPI、MCP（Streamable HTTP + SSE）与 A2A 的酒店直连验证服务。",
+        version="0.2.0",
+        lifespan=lifespan,
+    )
+
+    # Expose handles for tests and inspection
+    app.state.settings = cfg
+    app.state.clock = clk
+    app.state.db = database
+    app.state.telemetry = telemetry
+    app.state.engine = hotel_engine
+    app.state.concierge = concierge_service
+    app.state.rest_limiter = rest_limiter
+    app.state.mcp_limiter = mcp_limiter
+    app.state.concierge_limiter = concierge_limiter
+
+    @app.exception_handler(HotelError)
+    async def handle_hotel_error(_request: Request, exc: HotelError) -> JSONResponse:
+        payload = exc.to_dict()
+        payload["server_date"] = clk.today().isoformat()
+        payload["timezone"] = cfg.timezone
+        return JSONResponse(status_code=exc.http_status, content=payload)
+
+    # 1. Business REST API, Discovery, Web UI, A2A routes registered BEFORE mounts
+    app.include_router(create_discovery_router(cfg, clk, telemetry))
+    app.include_router(
+        create_rest_router(hotel_engine, concierge_service, clk, rest_limiter, concierge_limiter)
+    )
+    app.include_router(create_web_router(hotel_engine, telemetry, cfg, clk))
+    mount_a2a_routes(app, cfg.public_base_url, concierge_service, concierge_limiter)
+
+    # 2. Mount MCP Streamable HTTP at /mcp, and legacy SSE (/sse + /messages/) at root fallback
+    app.mount("/mcp", streamable_mcp_app)
+    app.mount("/", sse_mcp_app)
+
+    return app
+
+
+app = create_app()

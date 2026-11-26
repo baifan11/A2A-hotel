@@ -1,0 +1,192 @@
+"""Official A2A SDK 1.3.1 server: Agent Card (/.well-known/agent-card.json & agent.json) + /a2a."""
+
+from __future__ import annotations
+
+import uuid
+
+from a2a.server.agent_execution import AgentExecutor
+from a2a.server.agent_execution import RequestContext as A2ARequestContext
+from a2a.server.events import EventQueue
+from a2a.server.request_handlers import DefaultRequestHandler
+from a2a.server.routes.agent_card_routes import create_agent_card_routes
+from a2a.server.routes.fastapi_routes import add_a2a_routes_to_fastapi
+from a2a.server.routes.jsonrpc_routes import create_jsonrpc_routes
+from a2a.server.tasks import InMemoryTaskStore, TaskUpdater
+from a2a.types import (
+    AgentCapabilities,
+    AgentCard,
+    AgentInterface,
+    AgentProvider,
+    AgentSkill,
+    Part,
+)
+from fastapi import FastAPI
+
+from app.domain.catalog import HOTEL_NAME
+from app.domain.contracts import ConciergeService, HotelError, RequestContext
+from app.protocols.context import SlidingWindowRateLimiter
+
+
+def build_agent_card(public_base_url: str) -> AgentCard:
+    base = public_base_url.rstrip("/")
+    return AgentCard(
+        name=f"{HOTEL_NAME}礼宾 Agent",
+        description="云栖精品设计酒店官方礼宾与直连预订 Agent，支持信息咨询、查房报价、替代方案协商、锁房预订与订单管理。",
+        version="0.2.0",
+        provider=AgentProvider(
+            organization=HOTEL_NAME,
+            url=base,
+        ),
+        documentation_url=f"{base}/llms.txt",
+        supported_interfaces=[
+            AgentInterface(
+                url=f"{base}/a2a",
+                protocol_binding="JSONRPC",
+                protocol_version="1.0",
+            )
+        ],
+        capabilities=AgentCapabilities(
+            streaming=True,
+            push_notifications=False,
+        ),
+        default_input_modes=["text/plain", "application/json"],
+        default_output_modes=["text/plain", "application/json"],
+        skills=[
+            AgentSkill(
+                id="get_hotel_info",
+                name="酒店信息与设施政策咨询",
+                description="查询位置交通、地铁距离、停车场充电桩、健身房、洗衣房、大堂吧与入住取消政策。",
+                tags=["hotel", "info", "policy", "transit"],
+                examples=["这家酒店离地铁多远？能免费停车吗？有健身房吗？"],
+            ),
+            AgentSkill(
+                id="check_availability_and_quote",
+                name="实时查房与报价",
+                description="按日期、房型、楼层、是否临街、禁烟和入住人数查询真实房态、生成 10 分钟报价单，无完全匹配时自动给出替代方案。",
+                tags=["hotel", "availability", "quote"],
+                examples=["帮我查下周五和周六两晚，4层以上安静禁烟大床房，要2间"],
+            ),
+            AgentSkill(
+                id="create_reservation",
+                name="锁房下单",
+                description="在获得用户明确确认和入住人姓名、手机号后锁定房间 15 分钟并返回模拟支付链接。",
+                tags=["hotel", "booking", "reservation"],
+                examples=["确认预订刚才的方案，入住人张三，手机号 13800138000"],
+            ),
+            AgentSkill(
+                id="manage_reservation",
+                name="订单查询与取消",
+                description="凭订单号与预留手机号查询订单状态，或在符合取消政策时自助取消并释放房态。",
+                tags=["hotel", "order", "cancel"],
+                examples=["帮我取消订单 HT20261126-K7Q2，手机号 13800138000"],
+            ),
+            AgentSkill(
+                id="ask_concierge",
+                name="礼宾协商与特殊需求",
+                description="处理提前入住、免费婴儿床、预留车位等非结构化咨询，并记录到订单特殊需求。",
+                tags=["hotel", "concierge", "special-requests"],
+                examples=["我们大概上午 11 点到，能提前入住吗？另外需要一张婴儿床"],
+            ),
+        ],
+    )
+
+
+class ConciergeAgentExecutor(AgentExecutor):
+    def __init__(
+        self,
+        concierge: ConciergeService,
+        concierge_limiter: SlidingWindowRateLimiter,
+    ) -> None:
+        self.concierge = concierge
+        self.concierge_limiter = concierge_limiter
+
+    async def execute(self, context: A2ARequestContext, event_queue: EventQueue) -> None:
+        task_id = context.task_id or str(uuid.uuid4())
+        context_id = context.context_id or f"a2a-{str(uuid.uuid4())[:12]}"
+        updater = TaskUpdater(event_queue=event_queue, task_id=task_id, context_id=context_id)
+
+        user_text = context.get_user_input().strip()
+        if not user_text:
+            await updater.requires_input(
+                message=updater.new_agent_message([Part(text="请告诉我您想咨询或预订的酒店信息。")]),
+            )
+            return
+
+        await updater.start_work()
+
+        req_ctx = RequestContext(
+            protocol="A2A",
+            agent_name="A2A-Client",
+            session_id=context_id,
+            ip="127.0.0.1",
+            request_id=task_id[:12],
+        )
+
+        try:
+            self.concierge_limiter.check(req_ctx.ip)
+            resp = await self.concierge.ask(user_text, context_id, req_ctx)
+        except HotelError as exc:
+            err_msg = f"{exc.message}（错误码：{exc.code.value}）。{exc.hint}"
+            await updater.failed(
+                message=updater.new_agent_message([Part(text=err_msg)]),
+            )
+            return
+        except Exception as exc:  # pragma: no cover - defensive fallback
+            await updater.failed(
+                message=updater.new_agent_message([Part(text=f"礼宾服务处理异常：{exc}")]),
+            )
+            return
+
+        for idx, artifact in enumerate(resp.artifacts):
+            await updater.add_artifact(
+                parts=[Part(data=artifact)],
+                artifact_id=f"artifact-{idx + 1}",
+                name=str(artifact.get("type", f"result-{idx + 1}")),
+            )
+
+        agent_message = updater.new_agent_message([Part(text=resp.reply)])
+        if resp.state == "input_required":
+            await updater.requires_input(message=agent_message)
+        else:
+            await updater.complete(message=agent_message)
+
+    async def cancel(self, context: A2ARequestContext, event_queue: EventQueue) -> None:
+        task_id = context.task_id or str(uuid.uuid4())
+        context_id = context.context_id or "a2a-cancelled"
+        updater = TaskUpdater(event_queue=event_queue, task_id=task_id, context_id=context_id)
+        await updater.cancel(
+            message=updater.new_agent_message([Part(text="任务已取消。")]),
+        )
+
+
+def mount_a2a_routes(
+    app: FastAPI,
+    public_base_url: str,
+    concierge: ConciergeService,
+    concierge_limiter: SlidingWindowRateLimiter,
+) -> AgentCard:
+    agent_card = build_agent_card(public_base_url)
+    executor = ConciergeAgentExecutor(concierge, concierge_limiter)
+    handler = DefaultRequestHandler(
+        agent_executor=executor,
+        task_store=InMemoryTaskStore(),
+        agent_card=agent_card,
+    )
+    card_routes = create_agent_card_routes(
+        agent_card=agent_card,
+        card_url="/.well-known/agent-card.json",
+    ) + create_agent_card_routes(
+        agent_card=agent_card,
+        card_url="/.well-known/agent.json",
+    )
+    rpc_routes = create_jsonrpc_routes(
+        request_handler=handler,
+        rpc_url="/a2a",
+        enable_v0_3_compat=True,
+    )
+    add_a2a_routes_to_fastapi(
+        app,
+        agent_card_routes=card_routes,
+        jsonrpc_routes=rpc_routes,
+    )
+    return agent_card
