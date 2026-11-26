@@ -409,3 +409,24 @@ async def test_three_protocol_consistency_mcp_and_a2a(tmp_path: Path) -> None:
             assert [r["room_id"] for r in rest_opt["rooms"]] == [
                 r["room_id"] for r in mcp_opt["rooms"]
             ] == [r["room_id"] for r in a2a_opt["rooms"]]
+
+
+@pytest.mark.asyncio
+async def test_template_escaping_and_host_validation(tmp_path: Path) -> None:
+    app, _ = _build_test_app(tmp_path)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            # Dashboard template uses data-* delegation, never inline JS string interpolation
+            r_dash = await client.get("/dashboard", headers={"X-Admin-Token": "secret-admin-token"})
+            assert r_dash.status_code == 200
+            assert "onclick=\"loadSessionDetail(" not in r_dash.text
+            assert "onsubmit=\"saveAnnotation(" not in r_dash.text
+            assert "onclick=\"toggleMaint(" not in r_dash.text
+
+            # Untrusted X-Forwarded-Host with invalid chars is ignored
+            r_land = await client.get(
+                "/", headers={"X-Forwarded-Host": "bad host</script>"}
+            )
+            assert r_land.status_code == 200
+            assert "bad host</script>" not in r_land.text

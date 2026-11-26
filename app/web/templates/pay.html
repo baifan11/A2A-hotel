@@ -101,7 +101,12 @@
         </form>
         <p class="note">本页面仅用于模拟确认预订信息，不会产生任何真实扣款。入住前一天 18:00 前可免费取消。</p>
         {% elif is_expired %}
-        <button type="button" class="pay-btn" id="copy-rebook-btn">复制重查指令给 AI 助手</button>
+        <button
+          type="button"
+          class="pay-btn"
+          id="copy-rebook-btn"
+          data-prompt="刚才的云栖精品设计酒店订单 {{ card.order_id if card else order_id }} 锁房超时了，请帮我重新查询 {{ card.check_in if card else '' }} 至 {{ card.check_out if card else '' }} 的房态并重新报价。"
+        >复制重查指令给 AI 助手</button>
         <p class="note" id="rebook-hint"></p>
         {% endif %}
       {% endif %}
@@ -127,7 +132,7 @@
       const rebookBtn = document.getElementById('copy-rebook-btn');
       if (rebookBtn) {
         rebookBtn.addEventListener('click', async function () {
-          const prompt = '刚才的云栖精品设计酒店订单 {{ card.order_id if card else order_id }} 锁房超时了，请帮我重新查询 {{ card.check_in if card else "" }} 至 {{ card.check_out if card else "" }} 的房态并重新报价。';
+          const prompt = rebookBtn.dataset.prompt || '';
           const hint = document.getElementById('rebook-hint');
           try {
             await navigator.clipboard.writeText(prompt);

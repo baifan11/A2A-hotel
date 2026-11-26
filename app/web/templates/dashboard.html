@@ -252,7 +252,7 @@
         return;
       }
       tbody.innerHTML = list.map(s => `
-        <tr class="clickable" onclick="loadSessionDetail('${escapeHtml(s.session_id)}')">
+        <tr class="clickable" data-session-id="${escapeHtml(s.session_id)}">
           <td><code>${escapeHtml(s.session_id)}</code></td>
           <td>${escapeHtml(s.agent_name || '-')}</td>
           <td>${escapeHtml(s.protocol)}</td>
@@ -291,8 +291,8 @@
       box.innerHTML = `
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
           <h3 style="margin:0;">会话详情：<code>${escapeHtml(s.session_id)}</code></h3>
-          <form onsubmit="saveAnnotation(event, '${escapeHtml(s.session_id)}')" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-            <label>人工介入次数：<input type="number" min="0" id="ann-count" value="${s.human_interventions}" style="width:64px;" /></label>
+          <form id="ann-form" data-session-id="${escapeHtml(s.session_id)}" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <label>人工介入次数：<input type="number" min="0" id="ann-count" value="${Number(s.human_interventions) || 0}" style="width:64px;" /></label>
             <input type="text" id="ann-notes" value="${escapeHtml(s.notes || '')}" placeholder="验证备注" style="width:200px;" />
             <button type="submit" class="btn btn-primary">保存标注</button>
           </form>
@@ -305,6 +305,10 @@
         </div>
         ${msgHtml}
       `;
+      const annForm = document.getElementById('ann-form');
+      if (annForm) {
+        annForm.addEventListener('submit', (ev) => saveAnnotation(ev, annForm.dataset.sessionId || ''));
+      }
     }
 
     async function saveAnnotation(ev, sid) {
@@ -334,13 +338,13 @@
           }
           const tags = `${r.is_street_facing ? '临街' : '安静'} · ${r.is_non_smoking ? '禁烟' : '可吸烟'}`;
           return `
-            <div class="room-cell st-${r.status}" onclick="toggleMaint('${r.room_id}','${targetDate}','${r.status}')">
+            <div class="room-cell st-${escapeHtml(r.status)}" data-room-id="${escapeHtml(r.room_id)}" data-date="${escapeHtml(targetDate)}" data-status="${escapeHtml(r.status)}">
               <div style="display:flex;justify-content:space-between;font-weight:700;">
-                <span>${r.room_id}</span><span>¥${r.daily_price}</span>
+                <span>${escapeHtml(r.room_id)}</span><span>¥${Number(r.daily_price)}</span>
               </div>
               <div>${escapeHtml(r.room_type_name)}</div>
               <div style="opacity:0.85;">${tags}</div>
-              <div style="margin-top:3px;font-weight:600;">${statusLabels[r.status] || r.status}</div>
+              <div style="margin-top:3px;font-weight:600;">${statusLabels[r.status] || escapeHtml(r.status)}</div>
               ${holdText}
             </div>
           `;
@@ -406,6 +410,14 @@
       if (selectedSessionId) loadSessionDetail(selectedSessionId);
     }
 
+    document.getElementById('sessions-tbody').addEventListener('click', (ev) => {
+      const row = ev.target.closest('tr[data-session-id]');
+      if (row && row.dataset.sessionId) loadSessionDetail(row.dataset.sessionId);
+    });
+    document.getElementById('room-matrix').addEventListener('click', (ev) => {
+      const cell = ev.target.closest('.room-cell[data-room-id]');
+      if (cell) toggleMaint(cell.dataset.roomId, cell.dataset.date, cell.dataset.status);
+    });
     ['filter-agent', 'filter-protocol', 'filter-src', 'matrix-date'].forEach(id => {
       document.getElementById(id).addEventListener('change', refreshState);
     });

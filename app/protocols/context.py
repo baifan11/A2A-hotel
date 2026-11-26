@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 import uuid
@@ -14,6 +15,8 @@ from app.clock import Clock
 from app.config import Settings
 from app.domain.contracts import ErrorCode, HotelError, RequestContext
 from app.domain.telemetry import resolve_fallback_session_id
+
+SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9.\-:\[\]]+$")
 
 
 def extract_client_ip(request: Request) -> str:
@@ -49,9 +52,13 @@ def resolve_public_base_url(request: Request, settings: Settings) -> str:
         return configured
 
     proto = request.headers.get("x-forwarded-proto") or request.url.scheme
+    if proto not in ("http", "https"):
+        proto = "http"
     host = request.headers.get("x-forwarded-host") or request.headers.get("host")
     if host:
-        return f"{proto}://{host}".rstrip("/")
+        host = host.split(",")[0].strip()
+        if SAFE_HOST_RE.fullmatch(host):
+            return f"{proto}://{host}".rstrip("/")
     return configured
 
 

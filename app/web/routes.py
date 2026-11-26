@@ -162,7 +162,7 @@ def create_web_router(
                     indent=2,
                 ),
                 "qr_svg": _make_qr_svg(qr_url),
-                "schema_org_json": json.dumps(schema_org, ensure_ascii=False),
+                "schema_org_json": json.dumps(schema_org, ensure_ascii=False).replace("</", "<\\/"),
                 "server_date": clock.today().isoformat(),
             },
         )
