@@ -1,0 +1,335 @@
+"""SQLite connection management, schema initialization, and deterministic demo seeding."""
+
+from __future__ import annotations
+
+import json
+import random
+import sqlite3
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import date, timedelta
+from typing import Any
+
+from app.domain.catalog import ROOMS_CATALOG
+from app.domain.contracts import RoomStatus
+
+DEMO_SEED = 20261126
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS rooms (
+    room_id TEXT PRIMARY KEY,
+    room_type TEXT NOT NULL,
+    room_type_name TEXT NOT NULL,
+    floor INTEGER NOT NULL,
+    is_street_facing INTEGER NOT NULL,
+    is_non_smoking INTEGER NOT NULL,
+    base_price INTEGER NOT NULL,
+    breakfast_included INTEGER NOT NULL,
+    max_adults INTEGER NOT NULL,
+    max_children INTEGER NOT NULL,
+    extra_bed_allowed INTEGER NOT NULL,
+    features_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS daily_room_status (
+    room_id TEXT NOT NULL,
+    date TEXT NOT NULL,
+    status TEXT NOT NULL,
+    daily_price INTEGER NOT NULL,
+    reservation_id TEXT,
+    held_until TEXT,
+    PRIMARY KEY (room_id, date),
+    FOREIGN KEY (room_id) REFERENCES rooms(room_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_daily_status_date ON daily_room_status(date, status);
+CREATE INDEX IF NOT EXISTS idx_daily_status_held ON daily_room_status(status, held_until);
+CREATE INDEX IF NOT EXISTS idx_daily_status_res ON daily_room_status(reservation_id);
+
+CREATE TABLE IF NOT EXISTS quotes (
+    quote_id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    query_json TEXT NOT NULL,
+    options_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS reservations (
+    order_id TEXT PRIMARY KEY,
+    check_in TEXT NOT NULL,
+    check_out TEXT NOT NULL,
+    nights INTEGER NOT NULL,
+    assigned_rooms_json TEXT NOT NULL,
+    adults INTEGER NOT NULL,
+    children INTEGER NOT NULL,
+    guest_name TEXT NOT NULL,
+    guest_phone TEXT NOT NULL,
+    special_requests_json TEXT NOT NULL,
+    subtotal INTEGER NOT NULL,
+    discount_json TEXT,
+    total_amount INTEGER NOT NULL,
+    quote_id TEXT,
+    option_id TEXT,
+    idempotency_key TEXT UNIQUE,
+    protocol_source TEXT NOT NULL,
+    agent_session_id TEXT,
+    agent_name TEXT,
+    order_status TEXT NOT NULL,
+    payment_status TEXT NOT NULL,
+    pay_token TEXT NOT NULL,
+    hold_expires_at TEXT,
+    created_at TEXT NOT NULL,
+    paid_at TEXT,
+    cancelled_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_res_idemp_combo
+    ON reservations(quote_id, option_id, guest_phone, created_at);
+CREATE INDEX IF NOT EXISTS idx_res_status_hold
+    ON reservations(order_status, hold_expires_at);
+
+CREATE TABLE IF NOT EXISTS verification_locks (
+    order_id TEXT PRIMARY KEY,
+    failed_attempts INTEGER NOT NULL DEFAULT 0,
+    locked_until TEXT
+);
+
+CREATE TABLE IF NOT EXISTS agent_sessions (
+    session_id TEXT PRIMARY KEY,
+    agent_name TEXT,
+    client_version TEXT,
+    protocol TEXT NOT NULL,
+    channel_src TEXT,
+    first_seen TEXT NOT NULL,
+    last_seen TEXT NOT NULL,
+    funnel_stage TEXT NOT NULL,
+    cancelled_count INTEGER NOT NULL DEFAULT 0,
+    error_count INTEGER NOT NULL DEFAULT 0,
+    call_count INTEGER NOT NULL DEFAULT 0,
+    human_interventions INTEGER NOT NULL DEFAULT 0,
+    notes TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS call_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    protocol TEXT NOT NULL,
+    capability TEXT NOT NULL,
+    request_json TEXT NOT NULL,
+    response_summary TEXT NOT NULL,
+    status TEXT NOT NULL,
+    error_code TEXT,
+    latency_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_call_logs_session ON call_logs(session_id, id);
+
+CREATE TABLE IF NOT EXISTS concierge_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    tool_calls_json TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_concierge_session ON concierge_messages(session_id, id);
+"""
+
+
+def compute_daily_price(base_price: int, target_date: date) -> int:
+    """Friday (4) and Saturday (5) nights get +15%, rounded to nearest RMB yuan."""
+    if target_date.weekday() in (4, 5):
+        return int(round(base_price * 1.15))
+    return base_price
+
+
+def next_weekday(start: date, target_weekday: int, min_offset_days: int = 1) -> date:
+    """Return the first date >= start + min_offset_days with the given weekday (0=Mon..6=Sun)."""
+    cursor = start + timedelta(days=min_offset_days)
+    delta = (target_weekday - cursor.weekday()) % 7
+    return cursor + timedelta(days=delta)
+
+
+class Database:
+    """SQLite database helper with WAL mode and serialized BEGIN IMMEDIATE write transactions."""
+
+    def __init__(self, db_path: str) -> None:
+        self.db_path = db_path
+        self._write_lock = threading.RLock()
+
+    def connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(
+            self.db_path,
+            timeout=10.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+
+    @contextmanager
+    def read_conn(self) -> Iterator[sqlite3.Connection]:
+        conn = self.connect()
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    @contextmanager
+    def write_tx(self) -> Iterator[sqlite3.Connection]:
+        with self._write_lock:
+            conn = self.connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                yield conn
+                conn.execute("COMMIT")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                conn.close()
+
+    def init_schema(self) -> None:
+        with self._write_lock:
+            conn = self.connect()
+            try:
+                conn.executescript(SCHEMA_SQL)
+            finally:
+                conn.close()
+
+    def ensure_seeded(self, today: date) -> bool:
+        """Seed demo data if rooms table is empty. Returns True if newly seeded."""
+        self.init_schema()
+        with self.read_conn() as conn:
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM rooms").fetchone()
+            if row and int(row["cnt"]) > 0:
+                return False
+        self.reset_demo_data(today)
+        return True
+
+    def reset_demo_data(self, today: date, seed: int = DEMO_SEED) -> dict[str, Any]:
+        """Reset all tables and deterministically generate 31 days (today..today+30) + presets."""
+        self.init_schema()
+        rng = random.Random(seed)
+
+        first_friday = next_weekday(today, 4, min_offset_days=1)
+        first_saturday = first_friday + timedelta(days=1)
+        second_saturday = first_saturday + timedelta(days=7)
+
+        tight_king_rooms = {"403", "404", "405", "503", "504", "505"}
+        tight_sold_out = {"403", "404", "405", "503", "504"}
+        alt_3f_quiet_kings = {"304", "305"}
+        suite_rooms = {"410", "510", "603", "604", "605", "606"}
+        maint_dates = {today, today + timedelta(days=1), today + timedelta(days=2)}
+
+        with self.write_tx() as conn:
+            for tbl in (
+                "call_logs",
+                "agent_sessions",
+                "concierge_messages",
+                "verification_locks",
+                "reservations",
+                "quotes",
+                "daily_room_status",
+                "rooms",
+            ):
+                conn.execute(f"DELETE FROM {tbl}")
+
+            conn.executemany(
+                """
+                INSERT INTO rooms (
+                    room_id, room_type, room_type_name, floor,
+                    is_street_facing, is_non_smoking, base_price,
+                    breakfast_included, max_adults, max_children,
+                    extra_bed_allowed, features_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        r.room_id,
+                        r.room_type.value,
+                        r.room_type_name,
+                        r.floor,
+                        1 if r.is_street_facing else 0,
+                        1 if r.is_non_smoking else 0,
+                        r.base_price,
+                        r.breakfast_included,
+                        r.max_occupancy.adults,
+                        r.max_occupancy.children,
+                        1 if r.extra_bed_allowed else 0,
+                        json.dumps(r.features, ensure_ascii=False),
+                    )
+                    for r in ROOMS_CATALOG
+                ],
+            )
+
+            # Generate 45 days so 30-day check-in + up to 14-night stay never hits missing rows
+            status_rows: list[tuple[str, str, str, int, None, None]] = []
+            for offset in range(45):
+                day = today + timedelta(days=offset)
+                day_str = day.isoformat()
+                is_weekend = day.weekday() in (4, 5)
+                occ_rate = 0.70 if is_weekend else 0.45
+
+                for room in ROOMS_CATALOG:
+                    price = compute_daily_price(room.base_price, day)
+                    booked = rng.random() < occ_rate
+                    status = RoomStatus.BOOKED if booked else RoomStatus.AVAILABLE
+
+                    # Preset 1: First Friday (+ Saturday for 2-night S2):
+                    # 4F/5F quiet non-smoking KING only 505 available; 304/305 available as alt
+                    if day in (first_friday, first_saturday):
+                        if room.room_id in tight_sold_out:
+                            status = RoomStatus.BOOKED
+                        elif room.room_id == "505":
+                            status = RoomStatus.AVAILABLE
+                        elif room.room_id in alt_3f_quiet_kings:
+                            status = RoomStatus.AVAILABLE
+                        elif room.room_id in tight_king_rooms:
+                            status = RoomStatus.AVAILABLE
+
+                    # Preset 2: Second Saturday: all 6 suites sold out; Fri/Sun have suites open
+                    if room.room_id in suite_rooms:
+                        if day == second_saturday:
+                            status = RoomStatus.BOOKED
+                        elif day in (
+                            second_saturday - timedelta(days=1),
+                            second_saturday + timedelta(days=1),
+                        ) and room.room_id in {"603", "604"}:
+                            status = RoomStatus.AVAILABLE
+
+                    # Preset 3: Room 208 under maintenance for today + next 2 days
+                    if room.room_id == "208" and day in maint_dates:
+                        status = RoomStatus.MAINTENANCE
+
+                    status_rows.append((room.room_id, day_str, status.value, price, None, None))
+
+            conn.executemany(
+                """
+                INSERT INTO daily_room_status (
+                    room_id, date, status, daily_price, reservation_id, held_until
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                status_rows,
+            )
+
+        return {
+            "reset_date": today.isoformat(),
+            "rooms_count": len(ROOMS_CATALOG),
+            "presets": {
+                "tight_high_floor_king_friday": first_friday.isoformat(),
+                "tight_high_floor_king_saturday": first_saturday.isoformat(),
+                "sold_out_suites_saturday": second_saturday.isoformat(),
+                "maintenance_room_208_dates": [d.isoformat() for d in sorted(maint_dates)],
+            },
+        }

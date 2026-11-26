@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+echo "[pre-commit] 自动执行类型检查与测试..."
+sh scripts/check.sh

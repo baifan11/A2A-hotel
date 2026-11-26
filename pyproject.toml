@@ -1,0 +1,46 @@
+[project]
+name = "yunqi-hotel-agent"
+version = "0.2.0"
+description = "云栖精品设计酒店 Agent 直连服务验证 Demo（v2）"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.165.0",
+    "uvicorn>=0.54.0",
+    "mcp>=2.3.0",
+    "a2a-sdk>=1.3.1",
+    "openai>=3.60.0",
+    "jinja2>=3.1.6",
+    "segno>=1.6.1",
+    "httpx>=0.28.1",
+    "pydantic>=2.14.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=0.25.0",
+    "ruff>=0.17.0",
+    "pyright>=1.1.400",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["B008", "E501"]
+
+[tool.pyright]
+pythonVersion = "3.12"
+venvPath = "."
+venv = ".venv"
+typeCheckingMode = "standard"
+include = ["app", "tests"]
+exclude = [".venv", "**/__pycache__"]
