@@ -661,7 +661,15 @@ class DefaultHotelEngine:
     ) -> ReservationCard:
         self.expire_holds()
         row = self._verify_phone(order_id, guest_phone)
-        return self._card(row)
+        card = self._card(row)
+        self._record(
+            ctx,
+            "manage_reservation",
+            {"action": "query", "order_id": order_id},
+            card.summary,
+            FunnelStage.RESERVATION,
+        )
+        return card
 
     def cancel_reservation(
         self, order_id: str, guest_phone: str, ctx: RequestContext
@@ -707,9 +715,21 @@ class DefaultHotelEngine:
                 "UPDATE daily_room_status SET status='AVAILABLE', reservation_id=NULL, held_until=NULL WHERE reservation_id=?",
                 (order_id,),
             )
-        self.telemetry.advance_session_stage(
-            row["agent_session_id"], FunnelStage.RESERVATION, cancelled=True
+        self.telemetry.record_call(
+            ctx=ctx,
+            capability="manage_reservation",
+            request_payload={"action": "cancel", "order_id": order_id},
+            response_summary="订单已取消，房间已释放。",
+            status="success",
+            error_code=None,
+            latency_ms=0,
+            funnel_stage=FunnelStage.RESERVATION,
+            cancelled=True,
         )
+        if row["agent_session_id"] and row["agent_session_id"] != ctx.session_id:
+            self.telemetry.advance_session_stage(
+                row["agent_session_id"], FunnelStage.RESERVATION, cancelled=True
+            )
         return CancelResult(
             order_id=order_id,
             order_status=OrderStatus.CANCELLED,
@@ -770,7 +790,7 @@ class DefaultHotelEngine:
     def get_reservation_for_payment(self, order_id: str, pay_token: str) -> ReservationCard:
         self.expire_holds()
         with self.db.read_conn() as conn:
-            row = self._payment_row(conn, order_id, pay_token)
+            row = self._payment_row(conn, order_id, pay_token, allow_closed=True)
         return self._card(row)
 
     def confirm_payment(self, order_id: str, pay_token: str, ctx: RequestContext) -> PayResult:
@@ -807,7 +827,9 @@ class DefaultHotelEngine:
         )
 
     @staticmethod
-    def _payment_row(conn: sqlite3.Connection, order_id: str, token: str) -> sqlite3.Row:
+    def _payment_row(
+        conn: sqlite3.Connection, order_id: str, token: str, *, allow_closed: bool = False
+    ) -> sqlite3.Row:
         row = conn.execute("SELECT * FROM reservations WHERE order_id=?", (order_id,)).fetchone()
         if row is None:
             raise HotelError(ErrorCode.ORDER_NOT_FOUND, "订单不存在。", "请检查订单号。")
@@ -815,7 +837,7 @@ class DefaultHotelEngine:
             raise HotelError(
                 ErrorCode.VERIFICATION_FAILED, "支付链接验证失败。", "请使用订单中的支付链接。"
             )
-        if row["order_status"] not in ("PENDING_PAYMENT", "CONFIRMED"):
+        if not allow_closed and row["order_status"] not in ("PENDING_PAYMENT", "CONFIRMED"):
             raise HotelError(ErrorCode.CANCEL_NOT_ALLOWED, "订单已取消或过期。", "请重新预订。")
         return row
 

@@ -19,8 +19,13 @@ from a2a.types import (
     AgentProvider,
     AgentSkill,
     Part,
+    Task,
+    TaskState,
+    TaskStatus,
 )
 from fastapi import FastAPI
+from google.protobuf import json_format
+from google.protobuf.struct_pb2 import Value
 
 from app.domain.catalog import HOTEL_NAME
 from app.domain.contracts import ConciergeService, HotelError, RequestContext
@@ -103,6 +108,14 @@ class ConciergeAgentExecutor(AgentExecutor):
     async def execute(self, context: A2ARequestContext, event_queue: EventQueue) -> None:
         task_id = context.task_id or str(uuid.uuid4())
         context_id = context.context_id or f"a2a-{str(uuid.uuid4())[:12]}"
+        if context.current_task is None:
+            initial_task = Task(
+                id=task_id,
+                context_id=context_id,
+                status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
+                history=[context.message] if context.message is not None else [],
+            )
+            await event_queue.enqueue_event(initial_task)
         updater = TaskUpdater(event_queue=event_queue, task_id=task_id, context_id=context_id)
 
         user_text = context.get_user_input().strip()
@@ -138,8 +151,10 @@ class ConciergeAgentExecutor(AgentExecutor):
             return
 
         for idx, artifact in enumerate(resp.artifacts):
+            data_value = Value()
+            json_format.ParseDict(artifact, data_value)
             await updater.add_artifact(
-                parts=[Part(data=artifact)],
+                parts=[Part(data=data_value)],
                 artifact_id=f"artifact-{idx + 1}",
                 name=str(artifact.get("type", f"result-{idx + 1}")),
             )

@@ -8,7 +8,7 @@ import uuid
 from typing import Any
 
 from mcp.server import MCPServer
-from mcp.server.context import Context
+from mcp.server.mcpserver import Context
 from mcp.server.transport_security import TransportSecuritySettings
 
 from app.domain.catalog import HOTEL_NAME, HOTEL_PROFILE
@@ -36,10 +36,10 @@ def _build_mcp_context(mcp_ctx: Context | None) -> RequestContext:
     ip = "127.0.0.1"
 
     if mcp_ctx is not None:
-        if mcp_ctx.session_id:
-            session_id = str(mcp_ctx.session_id)
         headers = mcp_ctx.headers or {}
         lower_headers = {k.lower(): v for k, v in headers.items()}
+        if lower_headers.get("mcp-session-id"):
+            session_id = str(lower_headers["mcp-session-id"])
         if lower_headers.get("x-agent-name"):
             agent_name = lower_headers["x-agent-name"]
         if lower_headers.get("cf-connecting-ip"):
@@ -47,9 +47,15 @@ def _build_mcp_context(mcp_ctx: Context | None) -> RequestContext:
         elif lower_headers.get("x-forwarded-for"):
             ip = lower_headers["x-forwarded-for"].split(",")[0].strip()
 
-        # Best-effort extraction of MCP clientInfo from SDK session if exposed
-        conn = getattr(mcp_ctx, "connection", None)
-        client_params = getattr(conn, "client_params", None) if conn is not None else None
+        req_ctx_inner = getattr(mcp_ctx, "request_context", None)
+        http_req = getattr(req_ctx_inner, "request", None) if req_ctx_inner is not None else None
+        if http_req is not None and hasattr(http_req, "query_params"):
+            src = http_req.query_params.get("src")
+            if src:
+                channel_src = str(src).strip()[:32]
+
+        session = getattr(mcp_ctx, "session", None)
+        client_params = getattr(session, "client_params", None) if session is not None else None
         client_info = getattr(client_params, "clientInfo", None) if client_params else None
         if client_info is not None:
             if getattr(client_info, "name", None):
@@ -100,8 +106,8 @@ def build_mcp_server(
         structured_output=True,
     )
     async def get_hotel_info(
+        ctx: Context,
         category: str = "all",
-        ctx: Context | None = None,
     ) -> HotelInfoResponse:
         req_ctx = _build_mcp_context(ctx)
         try:
@@ -119,6 +125,7 @@ def build_mcp_server(
         structured_output=True,
     )
     async def check_availability_and_quote(
+        ctx: Context,
         check_in: str,
         check_out: str,
         room_type: str | None = None,
@@ -129,7 +136,6 @@ def build_mcp_server(
         max_floor: int | None = None,
         is_street_facing: bool | None = None,
         is_non_smoking: bool | None = None,
-        ctx: Context | None = None,
     ) -> QuoteResponse:
         req_ctx = _build_mcp_context(ctx)
         req = QuoteRequest(
@@ -160,6 +166,7 @@ def build_mcp_server(
         structured_output=True,
     )
     async def create_reservation(
+        ctx: Context,
         guest_name: str,
         guest_phone: str,
         quote_id: str | None = None,
@@ -177,7 +184,6 @@ def build_mcp_server(
         is_non_smoking: bool | None = None,
         special_requests: list[str] | None = None,
         idempotency_key: str | None = None,
-        ctx: Context | None = None,
     ) -> ReservationCard:
         req_ctx = _build_mcp_context(ctx)
         req = CreateReservationRequest(
@@ -214,10 +220,10 @@ def build_mcp_server(
         structured_output=True,
     )
     async def manage_reservation(
+        ctx: Context,
         action: str,
         order_id: str,
         guest_phone: str,
-        ctx: Context | None = None,
     ) -> ReservationCard | CancelResult:
         req_ctx = _build_mcp_context(ctx)
         try:
@@ -244,9 +250,9 @@ def build_mcp_server(
         structured_output=True,
     )
     async def ask_concierge(
+        ctx: Context,
         message: str,
         session_id: str | None = None,
-        ctx: Context | None = None,
     ) -> ConciergeResponse:
         req_ctx = _build_mcp_context(ctx)
         try:
