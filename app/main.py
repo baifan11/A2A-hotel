@@ -8,15 +8,16 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from app.clock import Clock, SystemClock
 from app.concierge.agent import DeepSeekConciergeService
-from app.config import Settings, load_settings
-from app.domain.contracts import ConciergeService, HotelEngine, HotelError
+from app.config import DEFAULT_ADMIN_TOKEN, Settings, load_settings
+from app.domain.contracts import ConciergeService, ErrorCode, HotelEngine, HotelError
 from app.domain.db import Database
 from app.domain.engine import DefaultHotelEngine
-from app.domain.telemetry import ObservabilityStore
+from app.domain.telemetry import ObservabilityStore, redact_phones
 from app.protocols.a2a_server import mount_a2a_routes
 from app.protocols.context import SlidingWindowRateLimiter
 from app.protocols.discovery import create_discovery_router
@@ -38,14 +39,20 @@ def create_app(
     cfg = settings or load_settings()
     clk: Clock = clock or SystemClock()
 
-    if cfg.require_public_url and (
-        cfg.public_base_url.startswith("http://127.0.0.1")
-        or cfg.public_base_url.startswith("http://localhost")
-    ):
-        raise RuntimeError(
-            "REQUIRE_PUBLIC_URL=1 已启用，但 PUBLIC_BASE_URL 仍指向本机地址。"
-            "请先启动公网隧道（如 sh scripts/dev-tunnel.sh）并设置公网 HTTPS 地址。"
-        )
+    if cfg.require_public_url:
+        if (
+            cfg.public_base_url.startswith("http://127.0.0.1")
+            or cfg.public_base_url.startswith("http://localhost")
+        ):
+            raise RuntimeError(
+                "REQUIRE_PUBLIC_URL=1 已启用，但 PUBLIC_BASE_URL 仍指向本机地址。"
+                "请先启动公网隧道（如 sh scripts/dev-tunnel.sh）并设置公网 HTTPS 地址。"
+            )
+        if not cfg.admin_token.strip() or cfg.admin_token.strip() == DEFAULT_ADMIN_TOKEN:
+            raise RuntimeError(
+                "REQUIRE_PUBLIC_URL=1 已启用，禁止使用空值或默认管理员口令（ADMIN_TOKEN）。"
+                "请设置高熵随机 ADMIN_TOKEN 后再对外暴露服务。"
+            )
 
     database = db or Database(cfg.db_path)
     telemetry = ObservabilityStore(database, clk)
@@ -70,8 +77,12 @@ def create_app(
     concierge_limiter = SlidingWindowRateLimiter(cfg.rate_limit_concierge_per_hour, 3600)
 
     # Build MCP apps BEFORE lifespan so session_manager exists when lifespan runs
-    http_mcp, streamable_mcp_app, _sse_mcp, sse_mcp_app = create_mcp_apps(
-        hotel_engine, concierge_service, mcp_limiter, concierge_limiter
+    http_mcp, _streamable_mcp_app, _sse_mcp, _sse_mcp_app, composite_mcp_app = create_mcp_apps(
+        hotel_engine,
+        concierge_service,
+        mcp_limiter,
+        concierge_limiter,
+        trusted_proxies=cfg.trusted_proxies,
     )
 
     @asynccontextmanager
@@ -87,9 +98,7 @@ def create_app(
                     await asyncio.wait_for(stop_event.wait(), timeout=20.0)
                 except TimeoutError:
                     try:
-                        released = await asyncio.to_thread(hotel_engine.expire_holds)
-                        if released > 0:
-                            telemetry.broker.publish("holds_expired", {"count": released})
+                        await asyncio.to_thread(hotel_engine.expire_holds)
                     except Exception:
                         logger.exception("后台释放过期锁房失败")
 
@@ -112,7 +121,6 @@ def create_app(
         lifespan=lifespan,
     )
 
-    # Expose handles for tests and inspection
     app.state.settings = cfg
     app.state.clock = clk
     app.state.db = database
@@ -130,17 +138,47 @@ def create_app(
         payload["timezone"] = cfg.timezone
         return JSONResponse(status_code=exc.http_status, content=payload)
 
+    @app.exception_handler(RequestValidationError)
+    async def handle_validation_error(
+        _request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": {
+                    "code": ErrorCode.INVALID_PARAM.value,
+                    "message": "请求参数格式不正确。",
+                    "hint": "请对照 /openapi.json 或 /llms.txt 检查必填字段与类型后重试。",
+                    "details": {"issues": redact_phones(exc.errors())},
+                },
+                "server_date": clk.today().isoformat(),
+                "timezone": cfg.timezone,
+            },
+        )
+
     # 1. Business REST API, Discovery, Web UI, A2A routes registered BEFORE mounts
     app.include_router(create_discovery_router(cfg, clk, telemetry))
     app.include_router(
-        create_rest_router(hotel_engine, concierge_service, clk, rest_limiter, concierge_limiter)
+        create_rest_router(
+            hotel_engine,
+            concierge_service,
+            clk,
+            rest_limiter,
+            concierge_limiter,
+            trusted_proxies=cfg.trusted_proxies,
+        )
     )
-    app.include_router(create_web_router(hotel_engine, telemetry, cfg, clk))
-    mount_a2a_routes(app, cfg.public_base_url, concierge_service, concierge_limiter)
+    app.include_router(create_web_router(hotel_engine, database, telemetry, cfg, clk))
+    mount_a2a_routes(
+        app,
+        cfg.public_base_url,
+        concierge_service,
+        concierge_limiter,
+        trusted_proxies=cfg.trusted_proxies,
+    )
 
-    # 2. Mount MCP Streamable HTTP at /mcp, and legacy SSE (/sse + /messages/) at root fallback
-    app.mount("/mcp", streamable_mcp_app)
-    app.mount("/", sse_mcp_app)
+    # 2. Composite MCP mount handles /mcp, /mcp/, /sse, and /messages/ directly without 404/redirect
+    app.mount("/", composite_mcp_app)
 
     return app
 

@@ -39,6 +39,7 @@ def create_rest_router(
     clock: Clock,
     rest_limiter: SlidingWindowRateLimiter,
     concierge_limiter: SlidingWindowRateLimiter,
+    trusted_proxies: tuple[str, ...] = ("127.0.0.1", "::1"),
 ) -> APIRouter:
     router = APIRouter(prefix="/api/v1", tags=["Hotel Agent API"])
 
@@ -50,7 +51,7 @@ def create_rest_router(
             description="分类：all / location_transit / parking / gym / laundry / bar / policy / faq / room_types",
         ),
     ) -> HotelInfoResponse:
-        ctx = build_rest_context(request, clock, protocol="REST")
+        ctx = build_rest_context(request, clock, protocol="REST", trusted_proxies=trusted_proxies)
         rest_limiter.check(ctx.ip)
         return await asyncio.to_thread(engine.get_hotel_info, category, ctx)
 
@@ -68,7 +69,7 @@ def create_rest_router(
         is_street_facing: bool | None = Query(default=None),
         is_non_smoking: bool | None = Query(default=None),
     ) -> QuoteResponse:
-        ctx = build_rest_context(request, clock, protocol="REST")
+        ctx = build_rest_context(request, clock, protocol="REST", trusted_proxies=trusted_proxies)
         rest_limiter.check(ctx.ip)
         req = QuoteRequest(
             check_in=check_in,
@@ -86,7 +87,7 @@ def create_rest_router(
 
     @router.post("/quotes", response_model=QuoteResponse, summary="查房与实时报价（POST）")
     async def post_quote(request: Request, body: QuoteRequest) -> QuoteResponse:
-        ctx = build_rest_context(request, clock, protocol="REST")
+        ctx = build_rest_context(request, clock, protocol="REST", trusted_proxies=trusted_proxies)
         rest_limiter.check(ctx.ip)
         return await asyncio.to_thread(engine.check_availability_and_quote, body, ctx)
 
@@ -101,7 +102,7 @@ def create_rest_router(
         body: CreateReservationRequest,
         idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ) -> JSONResponse:
-        ctx = build_rest_context(request, clock, protocol="REST")
+        ctx = build_rest_context(request, clock, protocol="REST", trusted_proxies=trusted_proxies)
         rest_limiter.check(ctx.ip)
         effective_body = body
         if idempotency_key and not body.idempotency_key:
@@ -119,7 +120,7 @@ def create_rest_router(
         order_id: str,
         phone: str = Query(..., description="下单时预留的 11 位中国大陆手机号"),
     ) -> ReservationCard:
-        ctx = build_rest_context(request, clock, protocol="REST")
+        ctx = build_rest_context(request, clock, protocol="REST", trusted_proxies=trusted_proxies)
         rest_limiter.check(ctx.ip)
         return await asyncio.to_thread(engine.query_reservation, order_id, phone, ctx)
 
@@ -133,7 +134,7 @@ def create_rest_router(
         order_id: str,
         body: CancelBody,
     ) -> CancelResult:
-        ctx = build_rest_context(request, clock, protocol="REST")
+        ctx = build_rest_context(request, clock, protocol="REST", trusted_proxies=trusted_proxies)
         rest_limiter.check(ctx.ip)
         return await asyncio.to_thread(engine.cancel_reservation, order_id, body.guest_phone, ctx)
 
@@ -143,7 +144,7 @@ def create_rest_router(
         summary="与酒店 DeepSeek 礼宾 Agent 对话协商",
     )
     async def ask_concierge(request: Request, body: ConciergeBody) -> ConciergeResponse:
-        ctx = build_rest_context(request, clock, protocol="REST")
+        ctx = build_rest_context(request, clock, protocol="REST", trusted_proxies=trusted_proxies)
         rest_limiter.check(ctx.ip)
         concierge_limiter.check(ctx.ip)
         return await concierge.ask(body.message, body.session_id, ctx)

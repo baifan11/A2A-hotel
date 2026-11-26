@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import io
 import json
+import secrets
 from collections.abc import AsyncIterator
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -34,8 +37,13 @@ from app.domain.contracts import (
     OrderStatus,
     RequestContext,
 )
+from app.domain.db import Database
 from app.domain.telemetry import ObservabilityStore
-from app.protocols.context import build_rest_context, resolve_public_base_url
+from app.protocols.context import (
+    build_rest_context,
+    extract_client_ip,
+    resolve_public_base_url,
+)
 from app.protocols.discovery import (
     build_llms_txt,
     build_share_copy,
@@ -43,6 +51,8 @@ from app.protocols.discovery import (
 )
 
 TEMPLATES = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
+PAY_SESSION_COOKIE = "yunqi_pay_session"
+ADMIN_SESSION_COOKIE = "yunqi_admin_token"
 
 
 def _make_qr_svg(url: str) -> str:
@@ -52,6 +62,15 @@ def _make_qr_svg(url: str) -> str:
     return buf.getvalue().decode("utf-8")
 
 
+def _is_https_request(request: Request) -> bool:
+    proto = request.headers.get("x-forwarded-proto") or request.url.scheme
+    return proto.lower() == "https"
+
+
+def _hash_secret(val: str) -> str:
+    return hashlib.sha256(val.encode("utf-8")).hexdigest()
+
+
 def _extract_admin_token(request: Request) -> str | None:
     auth = request.headers.get("authorization", "")
     if auth.lower().startswith("bearer "):
@@ -59,7 +78,7 @@ def _extract_admin_token(request: Request) -> str | None:
     header_tok = request.headers.get("x-admin-token")
     if header_tok:
         return header_tok.strip()
-    cookie_tok = request.cookies.get("yunqi_admin_token")
+    cookie_tok = request.cookies.get(ADMIN_SESSION_COOKIE)
     if cookie_tok:
         return cookie_tok.strip()
     query_tok = request.query_params.get("token")
@@ -88,15 +107,54 @@ class MaintenanceBody(BaseModel):
 
 def create_web_router(
     engine: HotelEngine,
+    db: Database,
     telemetry: ObservabilityStore,
     settings: Settings,
     clock: Clock,
 ) -> APIRouter:
     router = APIRouter(include_in_schema=False)
 
+    def _issue_payment_challenge(order_id: str, total_amount: int, cookie_secret: str) -> str:
+        challenge_id = secrets.token_urlsafe(18)
+        expires_at = (clock.now() + timedelta(minutes=15)).isoformat(timespec="seconds")
+        with db.write_tx() as conn:
+            conn.execute(
+                "DELETE FROM payment_challenges WHERE expires_at <= ?",
+                (clock.now().isoformat(timespec="seconds"),),
+            )
+            conn.execute(
+                "INSERT INTO payment_challenges (challenge_id, order_id, total_amount, cookie_hash, expires_at, used) "
+                "VALUES (?, ?, ?, ?, ?, 0)",
+                (challenge_id, order_id, total_amount, _hash_secret(cookie_secret), expires_at),
+            )
+        return challenge_id
+
+    def _consume_payment_challenge(
+        challenge_id: str, order_id: str, expected_amount: int, cookie_secret: str
+    ) -> bool:
+        if not challenge_id or not cookie_secret:
+            return False
+        now_str = clock.now().isoformat(timespec="seconds")
+        cookie_hash = _hash_secret(cookie_secret)
+        with db.write_tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM payment_challenges WHERE challenge_id = ?", (challenge_id,)
+            ).fetchone()
+            if row is None or int(row["used"]) != 0 or str(row["expires_at"]) <= now_str:
+                return False
+            if str(row["order_id"]) != order_id or int(row["total_amount"]) != expected_amount:
+                return False
+            if not hmac.compare_digest(str(row["cookie_hash"]), cookie_hash):
+                return False
+            cur = conn.execute(
+                "UPDATE payment_challenges SET used = 1 WHERE challenge_id = ? AND used = 0",
+                (challenge_id,),
+            )
+            return cur.rowcount == 1
+
     @router.get("/")
     def landing_page(request: Request) -> Response:
-        ctx = build_rest_context(request, clock, protocol="REST")
+        ctx = build_rest_context(request, clock, protocol="REST", trusted_proxies=settings.trusted_proxies)
         base_url = resolve_public_base_url(request, settings)
         accept = request.headers.get("accept", "").lower()
 
@@ -182,18 +240,25 @@ def create_web_router(
         request: Request,
         order_id: str,
         t: str = Query(default=""),
-    ) -> HTMLResponse:
+    ) -> Response:
         error_message: str | None = None
         card = None
+        challenge_id = ""
+        pay_cookie = request.cookies.get(PAY_SESSION_COOKIE) or secrets.token_urlsafe(24)
+
         if not t:
             error_message = "缺少支付验证令牌，请使用 AI 助手发给您的完整支付链接。"
         else:
             try:
                 card = await asyncio.to_thread(engine.get_reservation_for_payment, order_id, t)
+                if card.order_status == OrderStatus.PENDING_PAYMENT:
+                    challenge_id = await asyncio.to_thread(
+                        _issue_payment_challenge, order_id, card.total_amount, pay_cookie
+                    )
             except HotelError as exc:
                 error_message = f"{exc.message}。{exc.hint}"
 
-        return TEMPLATES.TemplateResponse(
+        resp = TEMPLATES.TemplateResponse(
             request=request,
             name="pay.html",
             context={
@@ -201,6 +266,7 @@ def create_web_router(
                 "hotel_phone": HOTEL_PHONE,
                 "order_id": order_id,
                 "pay_token": t,
+                "challenge_id": challenge_id,
                 "card": card,
                 "error_message": error_message,
                 "just_paid": False,
@@ -210,35 +276,89 @@ def create_web_router(
                 "is_cancelled": bool(card and card.order_status == OrderStatus.CANCELLED),
             },
         )
+        if challenge_id:
+            resp.set_cookie(
+                PAY_SESSION_COOKIE,
+                pay_cookie,
+                httponly=True,
+                samesite="strict",
+                secure=_is_https_request(request),
+                max_age=1800,
+            )
+        return resp
 
     @router.post("/pay/{order_id}/confirm", response_class=HTMLResponse)
     async def confirm_payment_page(
         request: Request,
         order_id: str,
         t: str = Form(default=""),
-    ) -> HTMLResponse:
+        challenge_id: str = Form(default=""),
+        confirm_amount: str = Form(default=""),
+        human_confirmed: str = Form(default=""),
+    ) -> Response:
         ctx = RequestContext(
             protocol="PAY",
             agent_name="Human-Guest",
             session_id=f"pay-{order_id}",
-            ip=request.client.host if request.client else "127.0.0.1",
+            ip=extract_client_ip(request, settings.trusted_proxies),
             request_id=order_id,
         )
         error_message: str | None = None
         just_paid = False
         card = None
-        try:
-            await asyncio.to_thread(engine.confirm_payment, order_id, t, ctx)
-            card = await asyncio.to_thread(engine.get_reservation_for_payment, order_id, t)
-            just_paid = True
-        except HotelError as exc:
-            error_message = f"{exc.message}。{exc.hint}"
-            try:
-                card = await asyncio.to_thread(engine.get_reservation_for_payment, order_id, t)
-            except HotelError:
-                card = None
+        status_code = 200
+        pay_cookie = request.cookies.get(PAY_SESSION_COOKIE, "")
 
-        return TEMPLATES.TemplateResponse(
+        # Enforce interactive human confirmation bound to browser session cookie, order_id, and exact amount
+        parsed_amount: int | None = None
+        try:
+            parsed_amount = int(confirm_amount.strip())
+        except ValueError:
+            parsed_amount = None
+
+        challenge_ok = (
+            human_confirmed == "yes"
+            and parsed_amount is not None
+            and await asyncio.to_thread(
+                _consume_payment_challenge, challenge_id, order_id, parsed_amount, pay_cookie
+            )
+        )
+
+        if not challenge_ok:
+            status_code = 403
+            error_message = (
+                "未能核验本人页面确认凭证（请由入住人本人在浏览器打开支付链接、勾选核对确认框并点击按钮）。"
+            )
+            if t:
+                try:
+                    card = await asyncio.to_thread(engine.get_reservation_for_payment, order_id, t)
+                except HotelError:
+                    card = None
+        else:
+            try:
+                assert parsed_amount is not None
+                await asyncio.to_thread(
+                    engine.confirm_payment, order_id, t, ctx, expected_amount=parsed_amount
+                )
+                card = await asyncio.to_thread(engine.get_reservation_for_payment, order_id, t)
+                just_paid = True
+            except HotelError as exc:
+                status_code = exc.http_status
+                error_message = f"{exc.message}。{exc.hint}"
+                try:
+                    card = await asyncio.to_thread(engine.get_reservation_for_payment, order_id, t)
+                except HotelError:
+                    card = None
+
+        next_challenge = ""
+        if card and card.order_status == OrderStatus.PENDING_PAYMENT:
+            new_cookie = pay_cookie or secrets.token_urlsafe(24)
+            next_challenge = await asyncio.to_thread(
+                _issue_payment_challenge, order_id, card.total_amount, new_cookie
+            )
+            pay_cookie = new_cookie
+
+        resp = TEMPLATES.TemplateResponse(
             request=request,
             name="pay.html",
             context={
@@ -246,6 +366,7 @@ def create_web_router(
                 "hotel_phone": HOTEL_PHONE,
                 "order_id": order_id,
                 "pay_token": t,
+                "challenge_id": next_challenge,
                 "card": card,
                 "error_message": error_message,
                 "just_paid": just_paid,
@@ -254,7 +375,18 @@ def create_web_router(
                 "is_expired": bool(card and card.order_status == OrderStatus.EXPIRED),
                 "is_cancelled": bool(card and card.order_status == OrderStatus.CANCELLED),
             },
+            status_code=status_code,
         )
+        if next_challenge:
+            resp.set_cookie(
+                PAY_SESSION_COOKIE,
+                pay_cookie,
+                httponly=True,
+                samesite="strict",
+                secure=_is_https_request(request),
+                max_age=1800,
+            )
+        return resp
 
     # ---------------- Dashboard (ADMIN_TOKEN protected) ----------------
 
@@ -267,7 +399,7 @@ def create_web_router(
                 context={
                     "authorized": False,
                     "hotel_name": HOTEL_NAME,
-                    "auth_error": "请先输入管理员口令后查看验证仪表盘。"
+                    "auth_error": "管理员口令错误，请重试。"
                     if request.query_params.get("token")
                     else "",
                 },
@@ -295,23 +427,25 @@ def create_web_router(
         )
         if request.query_params.get("token"):
             resp.set_cookie(
-                "yunqi_admin_token",
+                ADMIN_SESSION_COOKIE,
                 settings.admin_token,
                 httponly=True,
-                samesite="lax",
+                samesite="strict",
+                secure=_is_https_request(request),
                 max_age=86400 * 7,
             )
         return resp
 
     @router.post("/dashboard/login")
-    def dashboard_login(token: str = Form(...)) -> Response:
+    def dashboard_login(request: Request, token: str = Form(...)) -> Response:
         if hmac.compare_digest(token.strip(), settings.admin_token):
             resp = RedirectResponse(url="/dashboard", status_code=303)
             resp.set_cookie(
-                "yunqi_admin_token",
+                ADMIN_SESSION_COOKIE,
                 settings.admin_token,
                 httponly=True,
-                samesite="lax",
+                samesite="strict",
+                secure=_is_https_request(request),
                 max_age=86400 * 7,
             )
             return resp
@@ -349,8 +483,9 @@ def create_web_router(
             agent_name=agent or None,
             protocol=protocol or None,
             channel_src=src or None,
+            limit=200,
         )
-        all_sessions = await asyncio.to_thread(telemetry.list_sessions)
+        all_sessions = await asyncio.to_thread(telemetry.list_sessions, limit=None)
         filter_options = {
             "agents": sorted({str(s["agent_name"]) for s in all_sessions if s.get("agent_name")}),
             "protocols": sorted({str(s["protocol"]) for s in all_sessions if s.get("protocol")}),
@@ -434,8 +569,9 @@ def create_web_router(
 
         async def event_stream() -> AsyncIterator[str]:
             yield "event: connected\ndata: {}\n\n"
+            loop = asyncio.get_running_loop()
             queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=100)
-            telemetry.broker._subscribers.add(queue)
+            telemetry.broker.register(loop, queue)
             try:
                 while True:
                     if await request.is_disconnected():
@@ -445,10 +581,9 @@ def create_web_router(
                         data = json.dumps(evt, ensure_ascii=False)
                         yield f"event: update\ndata: {data}\n\n"
                     except TimeoutError:
-                        # 20s heartbeat prevents Cloudflare Tunnel idle disconnects
                         yield ": ping\n\n"
             finally:
-                telemetry.broker._subscribers.discard(queue)
+                telemetry.broker.unregister(loop, queue)
 
         return StreamingResponse(
             event_stream(),

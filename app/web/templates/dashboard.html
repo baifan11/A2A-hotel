@@ -277,6 +277,7 @@
           <td>${escapeHtml(l.ts)}</td>
           <td>${escapeHtml(l.protocol)}</td>
           <td><code>${escapeHtml(l.capability)}</code></td>
+          <td><code style="font-size:11px;">${escapeHtml(l.request_json)}</code></td>
           <td>${escapeHtml(l.response_summary)}</td>
           <td>${escapeHtml(l.error_code || 'OK')}</td>
           <td>${l.latency_ms}ms</td>
@@ -299,8 +300,8 @@
         </div>
         <div style="overflow-x:auto;margin-top:10px;">
           <table>
-            <thead><tr><th>时间</th><th>协议</th><th>能力</th><th>结果摘要</th><th>状态/错误码</th><th>耗时</th></tr></thead>
-            <tbody>${logsHtml || '<tr><td colspan="6">无调用记录</td></tr>'}</tbody>
+            <thead><tr><th>时间</th><th>协议</th><th>能力</th><th>脱敏参数</th><th>结果摘要</th><th>状态/错误码</th><th>耗时</th></tr></thead>
+            <tbody>${logsHtml || '<tr><td colspan="7">无调用记录</td></tr>'}</tbody>
           </table>
         </div>
         ${msgHtml}
@@ -333,8 +334,10 @@
         const cells = list.map(r => {
           let holdText = '';
           if (r.status === 'HELD' && r.held_until) {
-            const leftMin = Math.max(0, Math.ceil((Date.parse(r.held_until) - nowMs) / 60000));
-            holdText = `<div>剩余 ${leftMin} 分钟</div>`;
+            const leftSec = Math.max(0, Math.floor((Date.parse(r.held_until) - nowMs) / 1000));
+            const mm = String(Math.floor(leftSec / 60)).padStart(2, '0');
+            const ss = String(leftSec % 60).padStart(2, '0');
+            holdText = `<div class="hold-countdown" data-deadline="${escapeHtml(r.held_until)}">剩余 ${mm}:${ss}</div>`;
           }
           const tags = `${r.is_street_facing ? '临街' : '安静'} · ${r.is_non_smoking ? '禁烟' : '可吸烟'}`;
           return `
@@ -443,6 +446,14 @@
 
     refreshState();
     connectSSE();
+    setInterval(() => {
+      document.querySelectorAll('.hold-countdown[data-deadline]').forEach((el) => {
+        const leftSec = Math.max(0, Math.floor((Date.parse(el.dataset.deadline) - Date.now()) / 1000));
+        const mm = String(Math.floor(leftSec / 60)).padStart(2, '0');
+        const ss = String(leftSec % 60).padStart(2, '0');
+        el.textContent = leftSec > 0 ? `剩余 ${mm}:${ss}` : '已超时';
+      });
+    }, 1000);
   </script>
 {% endif %}
 </body>

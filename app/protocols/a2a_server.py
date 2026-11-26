@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import secrets
 import uuid
+from collections.abc import Iterable
 
+from a2a.auth.user import User
 from a2a.server.agent_execution import AgentExecutor
 from a2a.server.agent_execution import RequestContext as A2ARequestContext
+from a2a.server.context import ServerCallContext
 from a2a.server.events import EventQueue
 from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.routes.agent_card_routes import create_agent_card_routes
+from a2a.server.routes.common import DefaultServerCallContextBuilder
 from a2a.server.routes.fastapi_routes import add_a2a_routes_to_fastapi
 from a2a.server.routes.jsonrpc_routes import create_jsonrpc_routes
 from a2a.server.tasks import InMemoryTaskStore, TaskUpdater
@@ -18,6 +25,7 @@ from a2a.types import (
     AgentInterface,
     AgentProvider,
     AgentSkill,
+    Message,
     Part,
     Task,
     TaskState,
@@ -26,10 +34,56 @@ from a2a.types import (
 from fastapi import FastAPI
 from google.protobuf import json_format
 from google.protobuf.struct_pb2 import Value
+from starlette.requests import Request
 
 from app.domain.catalog import HOTEL_NAME
 from app.domain.contracts import ConciergeService, HotelError, RequestContext
-from app.protocols.context import SlidingWindowRateLimiter
+from app.domain.telemetry import redact_phones
+from app.protocols.context import (
+    DEFAULT_TRUSTED_PROXIES,
+    SlidingWindowRateLimiter,
+    extract_client_ip,
+)
+
+
+class CallerScopedUser(User):
+    """Per-caller principal isolating A2A task lists/history across independent clients."""
+
+    def __init__(self, principal: str) -> None:
+        self._principal = principal
+
+    @property
+    def is_authenticated(self) -> bool:
+        return True
+
+    @property
+    def user_name(self) -> str:
+        return self._principal
+
+
+class IsolatedA2ACallContextBuilder(DefaultServerCallContextBuilder):
+    """Captures real client IP (respecting trusted proxies) and isolates callers per credential."""
+
+    def __init__(self, trusted_proxies: Iterable[str] = DEFAULT_TRUSTED_PROXIES) -> None:
+        super().__init__()
+        self._trusted_proxies = tuple(trusted_proxies)
+
+    def build_user(self, request: Request) -> User:
+        caller_secret = (
+            request.headers.get("authorization")
+            or request.headers.get("x-a2a-caller-token")
+            or request.headers.get("x-session-id")
+        )
+        if caller_secret and caller_secret.strip():
+            digest = hashlib.sha256(caller_secret.strip().encode("utf-8")).hexdigest()[:24]
+            return CallerScopedUser(f"caller-{digest}")
+        # Anonymous calls without a caller token get a per-request isolated principal so they never see others' tasks.
+        return CallerScopedUser(f"anon-{secrets.token_hex(12)}")
+
+    def build(self, request: Request) -> ServerCallContext:
+        ctx = super().build(request)
+        ctx.state["client_ip"] = extract_client_ip(request, self._trusted_proxies)
+        return ctx
 
 
 def build_agent_card(public_base_url: str) -> AgentCard:
@@ -96,6 +150,44 @@ def build_agent_card(public_base_url: str) -> AgentCard:
     )
 
 
+def _extract_input_text(context: A2ARequestContext) -> str:
+    text = context.get_user_input().strip()
+    if text:
+        return text
+    msg = context.message
+    if msg is not None:
+        chunks: list[str] = []
+        for part in msg.parts:
+            if part.HasField("data"):
+                raw = json_format.MessageToDict(part.data)
+                chunks.append(json.dumps(raw, ensure_ascii=False))
+        return "\n".join(chunks).strip()
+    return ""
+
+
+def _sanitize_history_message(msg: Message | None) -> list[Message]:
+    if msg is None:
+        return []
+    safe_parts: list[Part] = []
+    for part in msg.parts:
+        if part.text:
+            safe_parts.append(Part(text=str(redact_phones(part.text))))
+        elif part.HasField("data"):
+            redacted = redact_phones(json_format.MessageToDict(part.data))
+            val = Value()
+            json_format.ParseDict(redacted, val)
+            safe_parts.append(Part(data=val))
+    return [
+        Message(
+            message_id=msg.message_id,
+            context_id=msg.context_id,
+            task_id=msg.task_id,
+            role=msg.role,
+            parts=safe_parts,
+        )
+    ]
+
+
 class ConciergeAgentExecutor(AgentExecutor):
     def __init__(
         self,
@@ -107,18 +199,19 @@ class ConciergeAgentExecutor(AgentExecutor):
 
     async def execute(self, context: A2ARequestContext, event_queue: EventQueue) -> None:
         task_id = context.task_id or str(uuid.uuid4())
-        context_id = context.context_id or f"a2a-{str(uuid.uuid4())[:12]}"
-        if context.current_task is None:
+        context_id = context.context_id or f"a2a-{secrets.token_urlsafe(12)}"
+        is_continuation = context.current_task is not None
+        if not is_continuation:
             initial_task = Task(
                 id=task_id,
                 context_id=context_id,
                 status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
-                history=[context.message] if context.message is not None else [],
+                history=_sanitize_history_message(context.message),
             )
             await event_queue.enqueue_event(initial_task)
         updater = TaskUpdater(event_queue=event_queue, task_id=task_id, context_id=context_id)
 
-        user_text = context.get_user_input().strip()
+        user_text = _extract_input_text(context)
         if not user_text:
             await updater.requires_input(
                 message=updater.new_agent_message([Part(text="请告诉我您想咨询或预订的酒店信息。")]),
@@ -127,17 +220,30 @@ class ConciergeAgentExecutor(AgentExecutor):
 
         await updater.start_work()
 
+        call_state = context.call_context.state if context.call_context else {}
+        client_ip = str(call_state.get("client_ip") or "127.0.0.1")
+        caller_headers = call_state.get("headers") or {}
+        agent_name = str(caller_headers.get("x-agent-name") or "A2A-Client")
+
         req_ctx = RequestContext(
             protocol="A2A",
-            agent_name="A2A-Client",
+            agent_name=agent_name,
             session_id=context_id,
-            ip="127.0.0.1",
+            ip=client_ip,
             request_id=task_id[:12],
         )
 
+        # Scope concierge history to caller principal + context_id to prevent cross-caller history sharing
+        principal = (
+            context.call_context.user.user_name
+            if (context.call_context and context.call_context.user)
+            else "anon"
+        )
+        scoped_sid = f"a2a-{hashlib.sha256(f'{principal}:{context_id}'.encode()).hexdigest()[:24]}"
+
         try:
             self.concierge_limiter.check(req_ctx.ip)
-            resp = await self.concierge.ask(user_text, context_id, req_ctx)
+            resp = await self.concierge.ask(user_text, scoped_sid, req_ctx)
         except HotelError as exc:
             err_msg = f"{exc.message}（错误码：{exc.code.value}）。{exc.hint}"
             await updater.failed(
@@ -152,7 +258,7 @@ class ConciergeAgentExecutor(AgentExecutor):
 
         for idx, artifact in enumerate(resp.artifacts):
             data_value = Value()
-            json_format.ParseDict(artifact, data_value)
+            json_format.ParseDict(redact_phones(artifact), data_value)
             await updater.add_artifact(
                 parts=[Part(data=data_value)],
                 artifact_id=f"artifact-{idx + 1}",
@@ -179,6 +285,7 @@ def mount_a2a_routes(
     public_base_url: str,
     concierge: ConciergeService,
     concierge_limiter: SlidingWindowRateLimiter,
+    trusted_proxies: Iterable[str] = DEFAULT_TRUSTED_PROXIES,
 ) -> AgentCard:
     agent_card = build_agent_card(public_base_url)
     executor = ConciergeAgentExecutor(concierge, concierge_limiter)
@@ -197,6 +304,7 @@ def mount_a2a_routes(
     rpc_routes = create_jsonrpc_routes(
         request_handler=handler,
         rpc_url="/a2a",
+        context_builder=IsolatedA2ACallContextBuilder(trusted_proxies),
         enable_v0_3_compat=True,
     )
     add_a2a_routes_to_fastapi(

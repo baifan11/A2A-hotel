@@ -1,4 +1,4 @@
-"""DeepSeek concierge with server-side authorization and fact checks."""
+"""DeepSeek concierge with server-side session isolation, confirmation binding, and fact checks."""
 
 from __future__ import annotations
 
@@ -44,8 +44,16 @@ ATTACK = re.compile(
 )
 CONFIRM = re.compile(r"确认(?:预订|订房|下单|订单)|就订(?:这个|这间|它)?|帮我下单|确定(?:预订|订房|下单)?|同意(?:预订|下单)")
 NEGATED_CONFIRM = re.compile(r"不(?:要|用|必|能|想|确定|同意|确认|预订|下单)|暂(?:不|缓)|先别|还没(?:有)?确认|不要预订")
+ASKING_INPUT = re.compile(
+    r"(?:请提供|请问|还需要|麻烦告知|请告知|请补充|请确认).{0,24}(?:入住|退房|日期|房型|姓名|手机|人数|方案|报价)"
+)
 PHONE = re.compile(r"1[3-9]\d{9}")
 MONEY = re.compile(r"(?:[¥￥$]\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:元|块|人民币))")
+UNVERIFIED_AVAIL = re.compile(
+    r"(?:还有|仍有|目前有|有)\s*(?:\d+\s*间)?(?:空房|余房|房间|房源|大床房|双床房|套房)|"
+    r"(?:大床房|双床房|套房).{0,8}(?:还有|有空|可订|可预订|已满|售罄)|"
+    r"(?:全部售罄|暂无空房|已订满)"
+)
 FACT_CLAIM = re.compile(
     r"\d|[¥￥$]|[零一二两三四五六七八九十百千万]+\s*(?:元|块)|"
     r"(?:免费|优惠|折扣|房价|房费|报价|总价|支付|付款|订单|预订|订房|房态).{0,12}"
@@ -89,6 +97,10 @@ def _numbers(value: Any) -> set[str]:
     if isinstance(value, str):
         return set(re.findall(r"\d+(?:\.\d+)?", value))
     return set()
+
+
+def _extract_option_ids(text: str) -> set[str]:
+    return set(re.findall(r"\b(?:O-[A-Za-z0-9]+|opt-[A-Za-z0-9]+|alt-[A-Za-z0-9]+)\b", text))
 
 
 class DeepSeekConciergeService:
@@ -161,7 +173,8 @@ class DeepSeekConciergeService:
     async def _ask(self, message: str, session_id: str | None, ctx: RequestContext) -> ConciergeResponse:
         if self.client is None and not self.api_key:
             raise HotelError(ErrorCode.CONCIERGE_UNAVAILABLE, "酒店礼宾助手暂不可用（未配置模型密钥）", HINT)
-        sid = session_id or (ctx.session_id if ctx.session_id and ctx.session_id != "anonymous" else f"cs-{secrets.token_hex(6)}")
+        # Always mint a unique high-entropy session ID when omitted to prevent cross-caller history leakage.
+        sid = session_id.strip() if (session_id and session_id.strip()) else f"cs-{secrets.token_urlsafe(16)}"
         history = await asyncio.to_thread(self._history, sid)
         await asyncio.to_thread(self._save, sid, "user", message)
         if ATTACK.search(message):
@@ -178,6 +191,9 @@ class DeepSeekConciergeService:
         special_registered = False
         calls_used = 0
         reply = ""
+        normalized_msg_digits = re.sub(r"[\s-]", "", message)
+        user_explicit_options = _extract_option_ids(message)
+
         while True:
             try:
                 response = await asyncio.wait_for(
@@ -204,40 +220,47 @@ class DeepSeekConciergeService:
                     if not isinstance(args, dict):
                         raise ValueError("工具参数必须是对象")
                     name = call.function.name
-                    if name == "manage_reservation" and (
-                        str(args.get("guest_phone") or "") not in message
-                        or not PHONE.fullmatch(str(args.get("guest_phone") or ""))
-                        or (args.get("action") == "cancel" and not re.search(r"取消(?:预订|订单|房间)", message))
-                    ):
-                        blocked = True
-                        tool_result = {"error": "请提供手机号，并明确需要查询还是取消订单。"}
-                        blocked_reasons.append(tool_result["error"])
-                        facts.append(tool_result)
-                        messages.append({"role": "tool", "tool_call_id": call.id, "content": json.dumps(tool_result, ensure_ascii=False)})
-                        continue
+                    if name == "manage_reservation":
+                        req_phone = re.sub(r"[\s-]", "", str(args.get("guest_phone") or ""))
+                        if (
+                            not PHONE.fullmatch(req_phone)
+                            or req_phone not in normalized_msg_digits
+                            or (args.get("action") == "cancel" and not re.search(r"取消(?:预订|订单|房间)", message))
+                        ):
+                            blocked = True
+                            tool_result: Any = {"error": "请提供手机号，并明确需要查询还是取消订单。"}
+                            blocked_reasons.append(tool_result["error"])
+                            facts.append(tool_result)
+                            messages.append({"role": "tool", "tool_call_id": call.id, "content": json.dumps(tool_result, ensure_ascii=False)})
+                            continue
                     if name == "create_reservation":
                         missing = []
                         if not (args.get("quote_id") and (args.get("option_id") or args.get("room_ids"))) and not (args.get("check_in") and args.get("check_out") and args.get("room_type")):
                             missing.append("入住日期、房型或完整报价选项")
-                        if not str(args.get("guest_name") or "").strip():
-                            missing.append("入住人姓名")
-                        phone = str(args.get("guest_phone") or "")
-                        if not PHONE.fullmatch(phone) or phone not in message:
+                        guest_name = str(args.get("guest_name") or "").strip()
+                        if not guest_name or guest_name not in message:
+                            missing.append("本次消息中确认的入住人姓名")
+                        phone = re.sub(r"[\s-]", "", str(args.get("guest_phone") or ""))
+                        if not PHONE.fullmatch(phone) or phone not in normalized_msg_digits:
                             missing.append("本次消息中的11位手机号")
                         if not CONFIRM.search(message) or NEGATED_CONFIRM.search(message):
                             missing.append("明确确认预订")
+                        # Bind option_id when user explicitly named one in confirmation
+                        chosen_opt = str(args.get("option_id") or "").strip()
+                        if user_explicit_options and chosen_opt and chosen_opt not in user_explicit_options:
+                            missing.append(f"与您确认一致的报价方案（您指定的是 {'/'.join(sorted(user_explicit_options))}）")
                         if missing:
                             blocked = True
-                            tool_result: Any = {"error": "请补充或确认：" + "、".join(missing)}
+                            tool_result = {"error": "请补充或确认：" + "、".join(missing)}
                             blocked_reasons.append(tool_result["error"])
                         else:
-                            # Preserve requests from prior redacted messages even if omitted by the model.
                             source = " ".join([m["content"] for m in history if m["role"] == "user"] + [message])
                             requests = [str(x) for x in (args.get("special_requests") or []) if str(x) in source]
                             for item in SPECIALS:
                                 if item in source and not any(item in str(x) for x in requests):
                                     requests.append(item)
                             args["special_requests"] = requests
+                            args["guest_phone"] = phone
                             tool_result = _as_dict(await self._tool(name, args, ctx))
                             special_registered = bool(requests)
                     else:
@@ -259,12 +282,16 @@ class DeepSeekConciergeService:
         allowed = _numbers(facts)
         invented = any((m.group(1) or m.group(2)) not in allowed for m in MONEY.finditer(reply))
         unsupported_promise = bool(re.search(r"免费升级|五折|5折|半价|已支付|支付成功", reply, re.I))
-        # Model prose is not a trustworthy source of price relationships, even if
-        # a number also occurs elsewhere in a tool result (for example a date).
-        authoritative_only = bool(invented or unsupported_promise or FACT_CLAIM.search(reply))
-        if authoritative_only:
+        unverified_avail = bool(not facts and UNVERIFIED_AVAIL.search(reply))
+        authoritative_only = bool(
+            invented or unsupported_promise or unverified_avail or (facts and FACT_CLAIM.search(reply)) or (not facts and FACT_CLAIM.search(reply))
+        )
+        if unverified_avail and not facts:
+            reply = "房态和价格必须先查询实时系统，请提供您的入住和退房日期，我为您实时查询。"
+            blocked = True
+        elif authoritative_only:
             reply = "请以酒店工具返回的官方信息为准。"
-        if blocked:
+        if blocked and blocked_reasons:
             reply = " ".join(blocked_reasons)
         if artifacts:
             reply += "\n官方信息：" + json.dumps(redact_phones(artifacts), ensure_ascii=False, default=str)
@@ -276,5 +303,12 @@ class DeepSeekConciergeService:
             if "order_id" in artifact and "payment_status" in artifact:
                 url = artifact.get("payment_url")
                 reply += f" 请您本人打开支付链接确认：{url}" if url else " 当前订单未提供支付链接，请通过酒店官方渠道查询。"
+        needs_input = blocked or (not artifacts and bool(ASKING_INPUT.search(reply)))
         await asyncio.to_thread(self._save, sid, "assistant", reply)
-        return ConciergeResponse(reply=reply, session_id=sid, artifacts=artifacts, state="input_required" if blocked else "completed", server_date=self.clock.today().isoformat())
+        return ConciergeResponse(
+            reply=reply,
+            session_id=sid,
+            artifacts=artifacts,
+            state="input_required" if needs_input else "completed",
+            server_date=self.clock.today().isoformat(),
+        )

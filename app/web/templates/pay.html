@@ -97,6 +97,12 @@
         {% if is_pending %}
         <form method="post" action="/pay/{{ card.order_id }}/confirm">
           <input type="hidden" name="t" value="{{ pay_token }}" />
+          <input type="hidden" name="challenge_id" value="{{ challenge_id }}" />
+          <input type="hidden" name="confirm_amount" value="{{ card.total_amount }}" />
+          <label style="display:flex;gap:8px;align-items:flex-start;margin-top:16px;font-size:0.9rem;cursor:pointer;">
+            <input type="checkbox" name="human_confirmed" value="yes" required style="margin-top:4px;" />
+            <span>我已本人核对上述日期、房间与应付总额 ¥{{ card.total_amount }}，确认提交模拟预订。</span>
+          </label>
           <button type="submit" class="pay-btn">确认模拟预订 ¥{{ card.total_amount }}（不会扣款）</button>
         </form>
         <p class="note">本页面仅用于模拟确认预订信息，不会产生任何真实扣款。入住前一天 18:00 前可免费取消。</p>

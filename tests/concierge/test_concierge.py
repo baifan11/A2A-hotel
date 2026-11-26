@@ -178,3 +178,48 @@ async def test_tool_call_limit(setup: Any) -> None:
     assert engine.quotes == 6
     assert "上限" in result.reply
     assert len(client.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_session_isolation_confirmation_binding_and_unverified_avail(setup: Any) -> None:
+    service, engine, _ = setup
+
+    # Blocker #3: Omitting session_id twice must mint two distinct high-entropy sessions
+    service.client = FakeClient([answer("您好"), answer("您好")])
+    r1 = await service.ask("你好", None, CTX)
+    r2 = await service.ask("你好", None, CTX)
+    assert r1.session_id != r2.session_id and r1.session_id.startswith("cs-")
+
+    # Blocker #9a: Model swaps guest_name or option_id from what user confirmed -> blocked!
+    service.client = FakeClient(
+        [
+            answer(
+                calls=[
+                    call(
+                        "create_reservation",
+                        {
+                            "quote_id": "q1",
+                            "option_id": "opt-2",
+                            "guest_name": "李四",
+                            "guest_phone": "13800138000",
+                        },
+                    )
+                ]
+            ),
+            answer("好的"),
+        ]
+    )
+    r_swap = await service.ask("确认预订 opt-1，入住人张三，手机 13800138000", None, CTX)
+    assert r_swap.state == "input_required"
+    assert not engine.reservations
+
+    # Blocker #9b: Unverified availability claim without calling any tool -> blocked!
+    service.client = FakeClient([answer("明天大床房还有空房，可以入住。")])
+    r_avail = await service.ask("明天还有大床房吗？", None, CTX)
+    assert r_avail.state == "input_required"
+    assert "实时查询" in r_avail.reply
+
+    # Blocker #9c: Follow-up asking for missing dates returns state='input_required'
+    service.client = FakeClient([answer("请问您的入住和退房日期是哪天？")])
+    r_ask = await service.ask("我想订房", None, CTX)
+    assert r_ask.state == "input_required"

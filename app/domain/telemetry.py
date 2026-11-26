@@ -1,4 +1,4 @@
-"""Observability store: AgentSession funnel tracking, masked CallLog, SSE broadcast & export."""
+"""Observability store: AgentSession funnel tracking, masked CallLog, thread-safe SSE & export."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import re
+import threading
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -15,17 +16,35 @@ from app.clock import Clock
 from app.domain.contracts import FUNNEL_ORDER, FunnelStage, RequestContext, mask_phone
 from app.domain.db import Database
 
-PHONE_RE = re.compile(r"(?<!\d)(1[3-9]\d{9})(?!\d)")
+# Matches contiguous (13800138000) and spaced/hyphenated (138-0013-8000 / 138 0013 8000) CN mobile numbers
+PHONE_RE = re.compile(r"(?<!\d)(1[3-9]\d[\s-]?\d{4}[\s-]?\d{4})(?!\d)")
+SENSITIVE_KEY_TOKENS = ("phone", "pay_token", "admin_token", "api_key", "secret")
 
 
-def redact_phones(value: Any) -> Any:
+def redact_phones(value: Any, *, key_hint: str = "") -> Any:
+    lower_key = key_hint.lower()
     if isinstance(value, str):
+        if any(tok in lower_key for tok in ("pay_token", "admin_token", "api_key", "secret")):
+            return "***REDACTED***"
+        if "phone" in lower_key:
+            return mask_phone(value)
         return PHONE_RE.sub(lambda m: mask_phone(m.group(1)), value)
     if isinstance(value, dict):
-        return {k: redact_phones(v) for k, v in value.items()}
+        return {k: redact_phones(v, key_hint=str(k)) for k, v in value.items()}
     if isinstance(value, list):
-        return [redact_phones(v) for v in value]
+        return [redact_phones(v, key_hint=key_hint) for v in value]
     return value
+
+
+def _safe_csv_cell(value: Any) -> str:
+    text = str(value if value is not None else "")
+    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + text
+    return text
+
+
+def _safe_md_cell(value: Any) -> str:
+    return str(value if value is not None else "").replace("|", "\\|").replace("\n", " ").replace("\r", " ")
 
 
 def resolve_fallback_session_id(ip: str, user_agent: str, clock: Clock) -> str:
@@ -37,28 +56,66 @@ def resolve_fallback_session_id(ip: str, user_agent: str, clock: Clock) -> str:
 
 
 class EventBroker:
-    """In-memory pub/sub for pushing live updates to /dashboard SSE subscribers."""
+    """Thread-safe in-memory pub/sub pushing live updates onto each subscriber's event loop."""
 
     def __init__(self) -> None:
-        self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+        self._lock = threading.Lock()
+        self._subscribers: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]] = set()
+
+    def register(
+        self, loop: asyncio.AbstractEventLoop, queue: asyncio.Queue[dict[str, Any]]
+    ) -> None:
+        with self._lock:
+            self._subscribers.add((loop, queue))
+
+    def unregister(
+        self, loop: asyncio.AbstractEventLoop, queue: asyncio.Queue[dict[str, Any]]
+    ) -> None:
+        with self._lock:
+            self._subscribers.discard((loop, queue))
 
     def publish(self, event_type: str, payload: dict[str, Any] | None = None) -> None:
         message = {"type": event_type, "payload": payload or {}}
-        for queue in list(self._subscribers):
+        with self._lock:
+            targets = list(self._subscribers)
+        for loop, queue in targets:
+            if loop.is_closed():
+                continue
+
+            def _put(q: asyncio.Queue[dict[str, Any]] = queue) -> None:
+                try:
+                    q.put_nowait(message)
+                except asyncio.QueueFull:
+                    pass
+
             try:
-                queue.put_nowait(message)
-            except asyncio.QueueFull:
+                loop.call_soon_threadsafe(_put)
+            except RuntimeError:
                 pass
 
     async def subscribe(self) -> AsyncIterator[dict[str, Any]]:
+        loop = asyncio.get_running_loop()
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=100)
-        self._subscribers.add(queue)
+        self.register(loop, queue)
         try:
             while True:
-                item = await queue.get()
-                yield item
+                yield await queue.get()
         finally:
-            self._subscribers.discard(queue)
+            self.unregister(loop, queue)
+
+
+def _parse_visited(raw: Any, fallback_stage: str | None = None) -> set[str]:
+    visited: set[str] = set()
+    if isinstance(raw, str) and raw:
+        try:
+            loaded = json.loads(raw)
+            if isinstance(loaded, list):
+                visited.update(str(x) for x in loaded)
+        except json.JSONDecodeError:
+            pass
+    if not visited and fallback_stage:
+        visited.add(fallback_stage)
+    return visited
 
 
 class ObservabilityStore:
@@ -84,22 +141,24 @@ class ObservabilityStore:
         masked_req = json.dumps(redact_phones(request_payload), ensure_ascii=False)
         masked_summary = str(redact_phones(response_summary))
         stage = funnel_stage.value if funnel_stage else FunnelStage.DISCOVERY.value
+        succeeded = error_code is None
 
         with self.db.write_tx() as conn:
             existing = conn.execute(
-                "SELECT funnel_stage, channel_src, agent_name, client_version "
+                "SELECT funnel_stage, visited_stages_json, channel_src, agent_name, client_version "
                 "FROM agent_sessions WHERE session_id = ?",
                 (ctx.session_id,),
             ).fetchone()
 
             if existing is None:
+                visited = [stage] if (succeeded and funnel_stage is not None) else []
                 conn.execute(
                     """
                     INSERT INTO agent_sessions (
                         session_id, agent_name, client_version, protocol, channel_src,
-                        first_seen, last_seen, funnel_stage, cancelled_count,
-                        error_count, call_count, human_interventions, notes
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, '')
+                        first_seen, last_seen, funnel_stage, visited_stages_json,
+                        cancelled_count, error_count, call_count, human_interventions, notes
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, '')
                     """,
                     (
                         ctx.session_id,
@@ -110,18 +169,25 @@ class ObservabilityStore:
                         ts,
                         ts,
                         stage,
+                        json.dumps(visited),
                         1 if cancelled else 0,
                         1 if error_code else 0,
                     ),
                 )
             else:
-                prev_rank = FUNNEL_ORDER.get(str(existing["funnel_stage"]), 1)
+                prev_stage = str(existing["funnel_stage"])
+                visited_set = _parse_visited(existing["visited_stages_json"], prev_stage)
+                if succeeded and funnel_stage is not None:
+                    visited_set.add(stage)
+                prev_rank = FUNNEL_ORDER.get(prev_stage, 1)
                 new_rank = FUNNEL_ORDER.get(stage, 1)
-                final_stage = stage if new_rank > prev_rank else str(existing["funnel_stage"])
+                final_stage = (
+                    stage if (succeeded and new_rank > prev_rank) else prev_stage
+                )
                 final_src = existing["channel_src"] or ctx.channel_src
                 final_agent = (
                     ctx.agent_name
-                    if ctx.agent_name and (existing["agent_name"] in (None, "", "Unknown"))
+                    if ctx.agent_name and (existing["agent_name"] in (None, "", "Unknown", "MCP-Client"))
                     else existing["agent_name"]
                 )
                 final_ver = existing["client_version"] or ctx.client_version
@@ -130,6 +196,7 @@ class ObservabilityStore:
                     UPDATE agent_sessions
                     SET last_seen = ?,
                         funnel_stage = ?,
+                        visited_stages_json = ?,
                         channel_src = ?,
                         agent_name = ?,
                         client_version = ?,
@@ -141,6 +208,7 @@ class ObservabilityStore:
                     (
                         ts,
                         final_stage,
+                        json.dumps(sorted(visited_set)),
                         final_src,
                         final_agent,
                         final_ver,
@@ -166,7 +234,7 @@ class ObservabilityStore:
                     masked_summary,
                     status,
                     error_code,
-                    latency_ms,
+                    max(0, int(latency_ms)),
                 ),
             )
 
@@ -183,23 +251,27 @@ class ObservabilityStore:
         ts = self.clock.now().isoformat(timespec="seconds")
         with self.db.write_tx() as conn:
             row = conn.execute(
-                "SELECT funnel_stage FROM agent_sessions WHERE session_id = ?",
+                "SELECT funnel_stage, visited_stages_json FROM agent_sessions WHERE session_id = ?",
                 (session_id,),
             ).fetchone()
             if row is None:
                 return
-            prev_rank = FUNNEL_ORDER.get(str(row["funnel_stage"]), 1)
+            prev_stage = str(row["funnel_stage"])
+            visited_set = _parse_visited(row["visited_stages_json"], prev_stage)
+            visited_set.add(stage.value)
+            prev_rank = FUNNEL_ORDER.get(prev_stage, 1)
             new_rank = FUNNEL_ORDER.get(stage.value, 1)
-            final_stage = stage.value if new_rank > prev_rank else str(row["funnel_stage"])
+            final_stage = stage.value if new_rank > prev_rank else prev_stage
             conn.execute(
                 """
                 UPDATE agent_sessions
                 SET last_seen = ?,
                     funnel_stage = ?,
+                    visited_stages_json = ?,
                     cancelled_count = cancelled_count + ?
                 WHERE session_id = ?
                 """,
-                (ts, final_stage, 1 if cancelled else 0, session_id),
+                (ts, final_stage, json.dumps(sorted(visited_set)), 1 if cancelled else 0, session_id),
             )
         self.broker.publish("session_updated", {"session_id": session_id, "stage": stage.value})
 
@@ -222,6 +294,7 @@ class ObservabilityStore:
         agent_name: str | None = None,
         protocol: str | None = None,
         channel_src: str | None = None,
+        limit: int | None = 200,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -235,9 +308,10 @@ class ObservabilityStore:
             clauses.append("channel_src = ?")
             params.append(channel_src)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        limit_sql = f" LIMIT {int(limit)}" if limit is not None else ""
         with self.db.read_conn() as conn:
             rows = conn.execute(
-                f"SELECT * FROM agent_sessions {where} ORDER BY last_seen DESC LIMIT 200",
+                f"SELECT * FROM agent_sessions {where} ORDER BY last_seen DESC{limit_sql}",
                 params,
             ).fetchall()
         return [dict(r) for r in rows]
@@ -249,17 +323,18 @@ class ObservabilityStore:
         protocol: str | None = None,
         channel_src: str | None = None,
     ) -> dict[str, Any]:
+        """Aggregate funnel over ALL matching sessions (no 200-row cap) using actual visited stages."""
         sessions = self.list_sessions(
-            agent_name=agent_name, protocol=protocol, channel_src=channel_src
+            agent_name=agent_name, protocol=protocol, channel_src=channel_src, limit=None
         )
         counts = {stage.value: 0 for stage in FunnelStage}
         cancelled_sessions = 0
         total_calls = 0
         total_errors = 0
         for s in sessions:
-            rank = FUNNEL_ORDER.get(str(s["funnel_stage"]), 1)
+            visited = _parse_visited(s.get("visited_stages_json"), str(s["funnel_stage"]))
             for stage in FunnelStage:
-                if rank >= FUNNEL_ORDER[stage.value]:
+                if stage.value in visited:
                     counts[stage.value] += 1
             if int(s["cancelled_count"]) > 0:
                 cancelled_sessions += 1
@@ -297,7 +372,7 @@ class ObservabilityStore:
         }
 
     def export_report_csv(self) -> str:
-        sessions = self.list_sessions()
+        sessions = self.list_sessions(limit=None)
         buf = io.StringIO()
         writer = csv.writer(buf)
         writer.writerow(
@@ -319,25 +394,25 @@ class ObservabilityStore:
         for s in sessions:
             writer.writerow(
                 [
-                    s["session_id"],
-                    s["agent_name"],
-                    s["protocol"],
-                    s["channel_src"] or "",
-                    s["funnel_stage"],
+                    _safe_csv_cell(s["session_id"]),
+                    _safe_csv_cell(s["agent_name"]),
+                    _safe_csv_cell(s["protocol"]),
+                    _safe_csv_cell(s["channel_src"] or ""),
+                    _safe_csv_cell(s["funnel_stage"]),
                     s["call_count"],
                     s["error_count"],
                     s["cancelled_count"],
                     s["human_interventions"],
                     s["first_seen"],
                     s["last_seen"],
-                    s["notes"],
+                    _safe_csv_cell(s["notes"]),
                 ]
             )
         return buf.getvalue()
 
     def export_report_markdown(self) -> str:
         funnel = self.get_funnel()
-        sessions = self.list_sessions()
+        sessions = self.list_sessions(limit=None)
         lines = [
             f"# 云栖精品设计酒店 Agent 接入验证报告（{self.clock.now().strftime('%Y-%m-%d %H:%M')}）",
             "",
@@ -352,9 +427,9 @@ class ObservabilityStore:
         ]
         for s in sessions:
             lines.append(
-                f"| {s['session_id']} | {s['agent_name']} | {s['protocol']} | "
-                f"{s['channel_src'] or '-'} | {s['funnel_stage']} | "
-                f"{s['call_count']}/{s['error_count']} | {s['human_interventions']} | "
-                f"{s['notes'] or '-'} |"
+                f"| {_safe_md_cell(s['session_id'])} | {_safe_md_cell(s['agent_name'])} | "
+                f"{_safe_md_cell(s['protocol'])} | {_safe_md_cell(s['channel_src'] or '-')} | "
+                f"{_safe_md_cell(s['funnel_stage'])} | {s['call_count']}/{s['error_count']} | "
+                f"{s['human_interventions']} | {_safe_md_cell(s['notes'] or '-')} |"
             )
         return "\n".join(lines) + "\n"

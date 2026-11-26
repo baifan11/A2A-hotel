@@ -1,4 +1,4 @@
-"""SQLite connection management, schema initialization, and deterministic demo seeding."""
+"""SQLite connection management, schema initialization, rolling window & deterministic demo seeding."""
 
 from __future__ import annotations
 
@@ -13,8 +13,10 @@ from typing import Any
 
 from app.domain.catalog import ROOMS_CATALOG
 from app.domain.contracts import RoomStatus
+from app.domain.pricing import compute_weekend_adjusted_price
 
 DEMO_SEED = 20261126
+INVENTORY_HORIZON_DAYS = 45  # covers 30-day check-in window + up to 14-night stay
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS rooms (
@@ -72,6 +74,7 @@ CREATE TABLE IF NOT EXISTS reservations (
     quote_id TEXT,
     option_id TEXT,
     idempotency_key TEXT UNIQUE,
+    request_fingerprint TEXT,
     protocol_source TEXT NOT NULL,
     agent_session_id TEXT,
     agent_name TEXT,
@@ -89,6 +92,15 @@ CREATE INDEX IF NOT EXISTS idx_res_idemp_combo
 CREATE INDEX IF NOT EXISTS idx_res_status_hold
     ON reservations(order_status, hold_expires_at);
 
+CREATE TABLE IF NOT EXISTS payment_challenges (
+    challenge_id TEXT PRIMARY KEY,
+    order_id TEXT NOT NULL,
+    total_amount INTEGER NOT NULL,
+    cookie_hash TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS verification_locks (
     order_id TEXT PRIMARY KEY,
     failed_attempts INTEGER NOT NULL DEFAULT 0,
@@ -104,6 +116,7 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
     first_seen TEXT NOT NULL,
     last_seen TEXT NOT NULL,
     funnel_stage TEXT NOT NULL,
+    visited_stages_json TEXT NOT NULL DEFAULT '[]',
     cancelled_count INTEGER NOT NULL DEFAULT 0,
     error_count INTEGER NOT NULL DEFAULT 0,
     call_count INTEGER NOT NULL DEFAULT 0,
@@ -140,10 +153,8 @@ CREATE INDEX IF NOT EXISTS idx_concierge_session ON concierge_messages(session_i
 
 
 def compute_daily_price(base_price: int, target_date: date) -> int:
-    """Friday (4) and Saturday (5) nights get +15%, rounded to nearest RMB yuan."""
-    if target_date.weekday() in (4, 5):
-        return int(round(base_price * 1.15))
-    return base_price
+    """Friday (4) and Saturday (5) nights get +15%, using exact Decimal ROUND_HALF_UP."""
+    return compute_weekend_adjusted_price(base_price, target_date.weekday() in (4, 5))
 
 
 def next_weekday(start: date, target_weekday: int, min_offset_days: int = 1) -> date:
@@ -204,21 +215,75 @@ class Database:
             conn = self.connect()
             try:
                 conn.executescript(SCHEMA_SQL)
+                # Lightweight schema migrations for existing SQLite files
+                res_cols = {r["name"] for r in conn.execute("PRAGMA table_info(reservations)")}
+                if "request_fingerprint" not in res_cols:
+                    conn.execute("ALTER TABLE reservations ADD COLUMN request_fingerprint TEXT")
+                sess_cols = {r["name"] for r in conn.execute("PRAGMA table_info(agent_sessions)")}
+                if "visited_stages_json" not in sess_cols:
+                    conn.execute(
+                        "ALTER TABLE agent_sessions ADD COLUMN visited_stages_json TEXT NOT NULL DEFAULT '[]'"
+                    )
             finally:
                 conn.close()
 
     def ensure_seeded(self, today: date) -> bool:
-        """Seed demo data if rooms table is empty. Returns True if newly seeded."""
+        """Seed demo data if rooms table is empty, and ensure rolling 45-day window is populated."""
         self.init_schema()
         with self.read_conn() as conn:
             row = conn.execute("SELECT COUNT(*) AS cnt FROM rooms").fetchone()
-            if row and int(row["cnt"]) > 0:
-                return False
-        self.reset_demo_data(today)
-        return True
+            if not row or int(row["cnt"]) == 0:
+                self.reset_demo_data(today)
+                return True
+        self.ensure_inventory_window(today)
+        return False
+
+    def ensure_inventory_window(self, today: date, seed: int = DEMO_SEED) -> int:
+        """Roll forward missing daily_room_status rows through today + 44 days without touching existing rows."""
+        target_end = today + timedelta(days=INVENTORY_HORIZON_DAYS - 1)
+        target_end_str = target_end.isoformat()
+        with self.read_conn() as conn:
+            row = conn.execute("SELECT MAX(date) AS max_d FROM daily_room_status").fetchone()
+            if row and row["max_d"] and str(row["max_d"]) >= target_end_str:
+                return 0
+
+        added = 0
+        with self.write_tx() as conn:
+            existing_dates = {
+                str(r["date"])
+                for r in conn.execute(
+                    "SELECT DISTINCT date FROM daily_room_status WHERE date >= ?",
+                    (today.isoformat(),),
+                ).fetchall()
+            }
+            rows_to_insert: list[tuple[str, str, str, int, None, None]] = []
+            for offset in range(INVENTORY_HORIZON_DAYS):
+                day = today + timedelta(days=offset)
+                day_str = day.isoformat()
+                if day_str in existing_dates:
+                    continue
+                day_rng = random.Random(f"{seed}:{day_str}")
+                occ_rate = 0.70 if day.weekday() in (4, 5) else 0.45
+                for room in ROOMS_CATALOG:
+                    price = compute_daily_price(room.base_price, day)
+                    status = (
+                        RoomStatus.BOOKED if day_rng.random() < occ_rate else RoomStatus.AVAILABLE
+                    )
+                    rows_to_insert.append((room.room_id, day_str, status.value, price, None, None))
+            if rows_to_insert:
+                cur = conn.executemany(
+                    """
+                    INSERT OR IGNORE INTO daily_room_status (
+                        room_id, date, status, daily_price, reservation_id, held_until
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    rows_to_insert,
+                )
+                added = cur.rowcount
+        return added
 
     def reset_demo_data(self, today: date, seed: int = DEMO_SEED) -> dict[str, Any]:
-        """Reset all tables and deterministically generate 31 days (today..today+30) + presets."""
+        """Reset all tables and deterministically generate 45 days (today..today+44) + presets."""
         self.init_schema()
         rng = random.Random(seed)
 
@@ -238,6 +303,7 @@ class Database:
                 "agent_sessions",
                 "concierge_messages",
                 "verification_locks",
+                "payment_challenges",
                 "reservations",
                 "quotes",
                 "daily_room_status",
@@ -273,9 +339,8 @@ class Database:
                 ],
             )
 
-            # Generate 45 days so 30-day check-in + up to 14-night stay never hits missing rows
             status_rows: list[tuple[str, str, str, int, None, None]] = []
-            for offset in range(45):
+            for offset in range(INVENTORY_HORIZON_DAYS):
                 day = today + timedelta(days=offset)
                 day_str = day.isoformat()
                 is_weekend = day.weekday() in (4, 5)
@@ -286,8 +351,7 @@ class Database:
                     booked = rng.random() < occ_rate
                     status = RoomStatus.BOOKED if booked else RoomStatus.AVAILABLE
 
-                    # Preset 1: First Friday (+ Saturday for 2-night S2):
-                    # 4F/5F quiet non-smoking KING only 505 available; 304/305 available as alt
+                    # Preset 1: First Friday (+ Saturday for 2-night S2)
                     if day in (first_friday, first_saturday):
                         if room.room_id in tight_sold_out:
                             status = RoomStatus.BOOKED
@@ -298,7 +362,7 @@ class Database:
                         elif room.room_id in tight_king_rooms:
                             status = RoomStatus.AVAILABLE
 
-                    # Preset 2: Second Saturday: all 6 suites sold out; Fri/Sun have suites open
+                    # Preset 2: Second Saturday: all 6 suites sold out; Fri/Sun open
                     if room.room_id in suite_rooms:
                         if day == second_saturday:
                             status = RoomStatus.BOOKED

@@ -225,13 +225,33 @@ async def test_rest_end_to_end_booking_pay_cancel_and_dashboard(tmp_path: Path) 
             pay_url = order["payment_url"]
             token = parse_qs(urlparse(pay_url).query)["t"][0]
 
-            # Human views pay page & confirms
+            # Human views pay page & confirms (bare token POST without browser challenge MUST return 403!)
+            r_bare_post = await client.post(
+                f"/pay/{order['order_id']}/confirm",
+                data={"t": token},
+            )
+            assert r_bare_post.status_code == 403
+            r_still_pending = await client.get(
+                f"/api/v1/reservations/{order['order_id']}?phone=13800138000",
+                headers=headers,
+            )
+            assert r_still_pending.json()["order_status"] == "PENDING_PAYMENT"
+
             r_pay_view = await client.get(f"/pay/{order['order_id']}?t={token}")
             assert r_pay_view.status_code == 200
             assert "确认模拟预订" in r_pay_view.text
+            import re as _re
+
+            m_ch = _re.search(r'name="challenge_id"\s+value="([^"]+)"', r_pay_view.text)
+            assert m_ch, "challenge_id missing from pay.html"
             r_pay_ok = await client.post(
                 f"/pay/{order['order_id']}/confirm",
-                data={"t": token},
+                data={
+                    "t": token,
+                    "challenge_id": m_ch.group(1),
+                    "confirm_amount": str(order["total_amount"]),
+                    "human_confirmed": "yes",
+                },
             )
             assert r_pay_ok.status_code == 200
             assert "支付已确认" in r_pay_ok.text
@@ -302,14 +322,20 @@ async def test_three_protocol_consistency_mcp_and_a2a(tmp_path: Path) -> None:
             assert r_rest.status_code == 200
             rest_opt = r_rest.json()["exact_matches"][0]
 
-            # 2) MCP Streamable HTTP over tunnel-like Host header (must NOT 421)
+            # 2) Read exact WorkBuddy MCP URL from /connect/workbuddy (NO trailing slash: /mcp?src=text)
+            wb_cfg = (await client.get("/connect/workbuddy")).json()
+            mcp_url_full = wb_cfg["mcp_config"]["mcpServers"]["yunqi-hotel"]["url"]
+            parsed_mcp = urlparse(mcp_url_full)
+            mcp_path = parsed_mcp.path + (f"?{parsed_mcp.query}" if parsed_mcp.query else "")
+            assert mcp_path == "/mcp?src=text"
+
             mcp_headers = {
                 "Host": "demo-hotel.trycloudflare.com",
                 "Accept": "application/json, text/event-stream",
                 "Content-Type": "application/json",
             }
             init_resp = await client.post(
-                "/mcp/",
+                mcp_path,
                 headers=mcp_headers,
                 json={
                     "jsonrpc": "2.0",
@@ -328,13 +354,13 @@ async def test_three_protocol_consistency_mcp_and_a2a(tmp_path: Path) -> None:
             mcp_headers["Mcp-Session-Id"] = mcp_sid
 
             await client.post(
-                "/mcp/",
+                mcp_path,
                 headers=mcp_headers,
                 json={"jsonrpc": "2.0", "method": "notifications/initialized"},
             )
 
             tools_resp = await client.post(
-                "/mcp/",
+                mcp_path,
                 headers=mcp_headers,
                 json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
             )
@@ -350,7 +376,7 @@ async def test_three_protocol_consistency_mcp_and_a2a(tmp_path: Path) -> None:
             }
 
             call_resp = await client.post(
-                "/mcp/",
+                mcp_path,
                 headers=mcp_headers,
                 json={
                     "jsonrpc": "2.0",
@@ -370,6 +396,12 @@ async def test_three_protocol_consistency_mcp_and_a2a(tmp_path: Path) -> None:
             assert call_resp.status_code == 200
             mcp_payload = _parse_mcp_sse_or_json(call_resp)
             mcp_opt = mcp_payload["result"]["structuredContent"]["exact_matches"][0]
+
+            # Verify MCP client_info (WorkBuddy-Test / 1.0.0) was captured accurately in telemetry (Blocker #10)
+            adm = {"X-Admin-Token": "secret-admin-token"}
+            mcp_sess_detail = (await client.get(f"/dashboard/api/sessions/{mcp_sid}", headers=adm)).json()
+            assert mcp_sess_detail["session"]["agent_name"] == "WorkBuddy-Test"
+            assert mcp_sess_detail["session"]["client_version"] == "1.0.0"
 
             # 3) A2A Agent Card + compat alias + JSON-RPC SendMessage -> Concierge -> Quote
             card_resp = await client.get("/.well-known/agent-card.json")
@@ -430,3 +462,132 @@ async def test_template_escaping_and_host_validation(tmp_path: Path) -> None:
             )
             assert r_land.status_code == 200
             assert "bad host</script>" not in r_land.text
+
+
+@pytest.mark.asyncio
+async def test_public_admin_guard_a2a_ip_isolation_telemetry_and_redaction(tmp_path: Path) -> None:
+    # Blocker #2: Public mode refuses default ADMIN_TOKEN
+    bad_cfg = Settings(
+        public_base_url="https://demo-hotel.trycloudflare.com",
+        db_path=str(tmp_path / "bad.db"),
+        admin_token="yunqi-admin-demo",
+        deepseek_api_key=None,
+        deepseek_base_url="https://api.deepseek.com",
+        deepseek_model="deepseek-chat",
+        host="127.0.0.1",
+        port=8000,
+        timezone="Asia/Shanghai",
+        rate_limit_rest_per_min=60,
+        rate_limit_mcp_per_min=240,
+        rate_limit_concierge_per_hour=30,
+        require_public_url=True,
+    )
+    with pytest.raises(RuntimeError, match="ADMIN_TOKEN"):
+        create_app(settings=bad_cfg)
+
+    # Blocker #12 & #3: A2A per-IP rate limit isolation (1/hr) across two distinct client IPs via trusted proxy
+    class SimpleReplyClient:
+        def __init__(self) -> None:
+            self.chat = SimpleNamespace(completions=self)
+
+        async def create(self, **kwargs: Any) -> Any:
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="您好，欢迎咨询。", tool_calls=[]))]
+            )
+
+    cfg = Settings(
+        public_base_url="https://demo-hotel.trycloudflare.com",
+        db_path=str(tmp_path / "iso.db"),
+        admin_token="strong-random-token-xyz",
+        deepseek_api_key=None,
+        deepseek_base_url="https://api.deepseek.com",
+        deepseek_model="deepseek-chat",
+        host="127.0.0.1",
+        port=8000,
+        timezone="Asia/Shanghai",
+        rate_limit_rest_per_min=200,
+        rate_limit_mcp_per_min=200,
+        rate_limit_concierge_per_hour=1,
+        require_public_url=False,
+    )
+    clock = FixedClock(datetime(2026, 11, 26, 12, 0, tzinfo=SHANGHAI_TZ))
+    db = Database(cfg.db_path)
+    db.reset_demo_data(clock.today())
+    telemetry = ObservabilityStore(db, clock)
+    engine = DefaultHotelEngine(db, telemetry, clock=clock, public_base_url=cfg.public_base_url)
+    concierge = DeepSeekConciergeService(
+        engine=engine, db=db, telemetry=telemetry, clock=clock, client=SimpleReplyClient()
+    )
+    app = create_app(settings=cfg, clock=clock, db=db, engine=engine, concierge=concierge)
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            for idx, ip in enumerate(("203.0.113.10", "203.0.113.20"), start=1):
+                resp = await client.post(
+                    "/a2a",
+                    headers={
+                        "A2A-Version": "1.0",
+                        "X-Forwarded-For": ip,
+                        "X-Session-Id": f"caller-{idx}",
+                    },
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": f"r-{idx}",
+                        "method": "SendMessage",
+                        "params": {
+                            "message": {
+                                "messageId": f"m-{idx}",
+                                "role": "ROLE_USER",
+                                "parts": [{"text": f"你好，我的电话是 138-0013-800{idx}"}],
+                            }
+                        },
+                    },
+                )
+                assert resp.status_code == 200
+                task = resp.json()["result"]["task"]
+                assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+                # Blocker #3 & #11: phone in A2A task history is redacted
+                assert f"138-0013-800{idx}" not in json.dumps(task, ensure_ascii=False)
+
+            # Blocker #10: Failed REST quote logs error_code & pure-quote session does NOT inflate INQUIRY
+            r_bad = await client.post(
+                "/api/v1/quotes",
+                headers={"X-Session-Id": "quote-only-sess"},
+                json={"check_in": "2020-01-01", "check_out": "2020-01-02"},
+            )
+            assert r_bad.status_code == 400
+            r_good = await client.post(
+                "/api/v1/quotes",
+                headers={"X-Session-Id": "quote-only-sess"},
+                json={"check_in": "2026-11-30", "check_out": "2026-12-01"},
+            )
+            assert r_good.status_code == 200
+            det = telemetry.get_session_detail("quote-only-sess")
+            assert det is not None and len(det["logs"]) == 2
+            assert det["logs"][0]["error_code"] == "OUT_OF_BOOKING_WINDOW"
+            f_quote_only = telemetry.get_funnel()
+            # quote-only-sess visited QUOTE, NOT INQUIRY
+            assert f_quote_only["stages"]["INQUIRY"] == 0
+
+            # Blocker #10b: 205 synthetic sessions all counted (no 200-row cap) & CSV formula escaped
+            from app.domain.contracts import FunnelStage, RequestContext
+
+            for i in range(205):
+                telemetry.record_call(
+                    ctx=RequestContext(protocol="REST", agent_name="=CMD|test", session_id=f"syn-{i}"),
+                    capability="get_hotel_info",
+                    request_payload={"guest_phone": "138-0013-8000"},
+                    response_summary="ok",
+                    status="success",
+                    error_code=None,
+                    latency_ms=2,
+                    funnel_stage=FunnelStage.INQUIRY,
+                )
+            funnel_all = telemetry.get_funnel()
+            assert funnel_all["total_sessions"] >= 205
+            csv_out = telemetry.export_report_csv()
+            assert "'=CMD|test" in csv_out
+            assert "138-0013-8000" not in json.dumps(
+                telemetry.get_session_detail("syn-0"), ensure_ascii=False
+            )

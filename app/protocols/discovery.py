@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 import json
 import zipfile
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Request
@@ -41,6 +41,8 @@ def build_share_copy(base_url: str) -> str:
 
 def build_llms_txt(base_url: str, now: datetime) -> str:
     server_date = now.strftime("%Y-%m-%d")
+    example_in = (now.date() + timedelta(days=2)).isoformat()
+    example_out = (now.date() + timedelta(days=4)).isoformat()
     weekday_cn = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][now.weekday()]
     mcp_snippet = json.dumps(build_workbuddy_mcp_config(base_url), ensure_ascii=False, indent=2)
 
@@ -84,11 +86,11 @@ curl -s "{base_url}/api/v1/hotel?category=all" \\
 curl -s -X POST "{base_url}/api/v1/quotes" \\
   -H "Content-Type: application/json" \\
   -H "X-Agent-Name: WorkBuddy" -H "X-Session-Id: session-001" \\
-  -d '{{"check_in":"2026-12-04","check_out":"2026-12-06","room_type":"KING","rooms_needed":2,"adults":2,"min_floor":4,"is_street_facing":false,"is_non_smoking":true}}'
+  -d '{{"check_in":"{example_in}","check_out":"{example_out}","room_type":"KING","rooms_needed":2,"adults":2,"min_floor":4,"is_street_facing":false,"is_non_smoking":true}}'
 ```
 只读 GET 方式：
 ```bash
-curl -s "{base_url}/api/v1/quotes?check_in=2026-12-04&check_out=2026-12-06&room_type=KING&rooms_needed=1"
+curl -s "{base_url}/api/v1/quotes?check_in={example_in}&check_out={example_out}&room_type=KING&rooms_needed=1"
 ```
 
 3. **锁房下单**（锁房 15 分钟，返回模拟支付确认链接 `/pay/{{order_id}}?t=...`）：

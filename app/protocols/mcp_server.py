@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from collections.abc import Iterable, MutableMapping
 from typing import Any
 
 from mcp.server import MCPServer
@@ -25,11 +26,14 @@ from app.domain.contracts import (
     RequestContext,
     ReservationCard,
 )
-from app.protocols.context import SlidingWindowRateLimiter
+from app.protocols.context import DEFAULT_TRUSTED_PROXIES, SlidingWindowRateLimiter
 
 
-def _build_mcp_context(mcp_ctx: Context | None) -> RequestContext:
-    session_id = "mcp-anonymous"
+def _build_mcp_context(
+    mcp_ctx: Context | None,
+    trusted_proxies: Iterable[str] = DEFAULT_TRUSTED_PROXIES,
+) -> RequestContext:
+    session_id = ""
     agent_name = "MCP-Client"
     client_version: str | None = None
     channel_src: str | None = None
@@ -42,26 +46,45 @@ def _build_mcp_context(mcp_ctx: Context | None) -> RequestContext:
             session_id = str(lower_headers["mcp-session-id"])
         if lower_headers.get("x-agent-name"):
             agent_name = lower_headers["x-agent-name"]
-        if lower_headers.get("cf-connecting-ip"):
-            ip = lower_headers["cf-connecting-ip"]
-        elif lower_headers.get("x-forwarded-for"):
-            ip = lower_headers["x-forwarded-for"].split(",")[0].strip()
 
         req_ctx_inner = getattr(mcp_ctx, "request_context", None)
         http_req = getattr(req_ctx_inner, "request", None) if req_ctx_inner is not None else None
-        if http_req is not None and hasattr(http_req, "query_params"):
-            src = http_req.query_params.get("src")
-            if src:
-                channel_src = str(src).strip()[:32]
+        if http_req is not None:
+            peer_ip = http_req.client.host if getattr(http_req, "client", None) else "127.0.0.1"
+            ip = peer_ip
+            if peer_ip in set(trusted_proxies):
+                if lower_headers.get("cf-connecting-ip"):
+                    ip = lower_headers["cf-connecting-ip"].split(",")[0].strip()
+                elif lower_headers.get("x-forwarded-for"):
+                    ip = lower_headers["x-forwarded-for"].split(",")[0].strip()
+            if hasattr(http_req, "query_params"):
+                src = http_req.query_params.get("src")
+                if src:
+                    channel_src = str(src).strip()[:32]
+                if not session_id:
+                    q_sid = http_req.query_params.get("session_id")
+                    if q_sid:
+                        session_id = f"mcp-sse-{q_sid}"
 
         session = getattr(mcp_ctx, "session", None)
+        if not session_id and session is not None:
+            session_id = f"mcp-conn-{id(session):x}"
         client_params = getattr(session, "client_params", None) if session is not None else None
-        client_info = getattr(client_params, "clientInfo", None) if client_params else None
+        # MCP v2.3.0 uses snake_case `client_info` (keep `clientInfo` fallback for older clients)
+        client_info = (
+            getattr(client_params, "client_info", None)
+            or getattr(client_params, "clientInfo", None)
+            if client_params
+            else None
+        )
         if client_info is not None:
             if getattr(client_info, "name", None):
                 agent_name = str(client_info.name)
             if getattr(client_info, "version", None):
                 client_version = str(client_info.version)
+
+    if not session_id:
+        session_id = f"mcp-{uuid.uuid4().hex[:12]}"
 
     return RequestContext(
         protocol="MCP",
@@ -84,6 +107,7 @@ def build_mcp_server(
     concierge: ConciergeService,
     mcp_limiter: SlidingWindowRateLimiter,
     concierge_limiter: SlidingWindowRateLimiter,
+    trusted_proxies: Iterable[str] = DEFAULT_TRUSTED_PROXIES,
 ) -> MCPServer:
     server = MCPServer(
         name="yunqi-hotel",
@@ -109,7 +133,7 @@ def build_mcp_server(
         ctx: Context,
         category: str = "all",
     ) -> HotelInfoResponse:
-        req_ctx = _build_mcp_context(ctx)
+        req_ctx = _build_mcp_context(ctx, trusted_proxies)
         try:
             mcp_limiter.check(req_ctx.ip)
             return await asyncio.to_thread(engine.get_hotel_info, category, req_ctx)
@@ -137,7 +161,7 @@ def build_mcp_server(
         is_street_facing: bool | None = None,
         is_non_smoking: bool | None = None,
     ) -> QuoteResponse:
-        req_ctx = _build_mcp_context(ctx)
+        req_ctx = _build_mcp_context(ctx, trusted_proxies)
         req = QuoteRequest(
             check_in=check_in,
             check_out=check_out,
@@ -185,7 +209,7 @@ def build_mcp_server(
         special_requests: list[str] | None = None,
         idempotency_key: str | None = None,
     ) -> ReservationCard:
-        req_ctx = _build_mcp_context(ctx)
+        req_ctx = _build_mcp_context(ctx, trusted_proxies)
         req = CreateReservationRequest(
             quote_id=quote_id,
             option_id=option_id,
@@ -225,7 +249,7 @@ def build_mcp_server(
         order_id: str,
         guest_phone: str,
     ) -> ReservationCard | CancelResult:
-        req_ctx = _build_mcp_context(ctx)
+        req_ctx = _build_mcp_context(ctx, trusted_proxies)
         try:
             mcp_limiter.check(req_ctx.ip)
             normalized = action.strip().lower()
@@ -254,11 +278,11 @@ def build_mcp_server(
         message: str,
         session_id: str | None = None,
     ) -> ConciergeResponse:
-        req_ctx = _build_mcp_context(ctx)
+        req_ctx = _build_mcp_context(ctx, trusted_proxies)
         try:
             mcp_limiter.check(req_ctx.ip)
             concierge_limiter.check(req_ctx.ip)
-            return await concierge.ask(message, session_id or req_ctx.session_id, req_ctx)
+            return await concierge.ask(message, session_id, req_ctx)
         except HotelError as exc:
             raise _format_hotel_error(exc) from exc
 
@@ -282,26 +306,47 @@ def build_transport_security() -> TransportSecuritySettings:
     return TransportSecuritySettings(enable_dns_rebinding_protection=False)
 
 
+class CompositeMcpApp:
+    """ASGI dispatcher serving /mcp and /mcp/ directly (no 404/redirect) alongside legacy /sse."""
+
+    def __init__(self, streamable_app: Any, sse_app: Any) -> None:
+        self.streamable_app = streamable_app
+        self.sse_app = sse_app
+
+    async def __call__(self, scope: MutableMapping[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") == "http":
+            path = str(scope.get("path", ""))
+            if path in ("/mcp", "/mcp/"):
+                normalized = dict(scope)
+                normalized["path"] = "/mcp"
+                normalized["raw_path"] = b"/mcp"
+                await self.streamable_app(normalized, receive, send)
+                return
+        await self.sse_app(scope, receive, send)
+
+
 def create_mcp_apps(
     engine: HotelEngine,
     concierge: ConciergeService,
     mcp_limiter: SlidingWindowRateLimiter,
     concierge_limiter: SlidingWindowRateLimiter,
-) -> tuple[MCPServer, Any, MCPServer, Any]:
-    """Create separate Streamable HTTP (/mcp) and legacy SSE (/sse) MCP apps sharing one engine."""
+    trusted_proxies: Iterable[str] = DEFAULT_TRUSTED_PROXIES,
+) -> tuple[MCPServer, Any, MCPServer, Any, CompositeMcpApp]:
+    """Create Streamable HTTP (/mcp) and legacy SSE (/sse) MCP apps plus unified dispatcher."""
     security = build_transport_security()
 
-    http_mcp = build_mcp_server(engine, concierge, mcp_limiter, concierge_limiter)
+    http_mcp = build_mcp_server(engine, concierge, mcp_limiter, concierge_limiter, trusted_proxies)
     streamable_app = http_mcp.streamable_http_app(
-        streamable_http_path="/",
+        streamable_http_path="/mcp",
         transport_security=security,
     )
 
-    sse_mcp = build_mcp_server(engine, concierge, mcp_limiter, concierge_limiter)
+    sse_mcp = build_mcp_server(engine, concierge, mcp_limiter, concierge_limiter, trusted_proxies)
     sse_app = sse_mcp.sse_app(
         sse_path="/sse",
         message_path="/messages/",
         transport_security=security,
     )
 
-    return http_mcp, streamable_app, sse_mcp, sse_app
+    composite = CompositeMcpApp(streamable_app, sse_app)
+    return http_mcp, streamable_app, sse_mcp, sse_app, composite

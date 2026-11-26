@@ -12,8 +12,9 @@ from app.domain.contracts import (
     QuoteRequest,
     RequestContext,
 )
-from app.domain.db import Database, next_weekday
+from app.domain.db import Database, compute_daily_price, next_weekday
 from app.domain.engine import DefaultHotelEngine
+from app.domain.pricing import apply_long_stay_discount
 from app.domain.telemetry import ObservabilityStore
 
 CTX = RequestContext(protocol="A2A", session_id="test")
@@ -79,10 +80,14 @@ def test_rooms_alias_and_pricing(env):
         base = conn.execute(
             "SELECT base_price FROM rooms WHERE room_id=?", (option.rooms[0].room_id,)
         ).fetchone()[0]
-    assert [n.price for n in option.rooms[0].nightly_prices] == [round(base * 1.15)] * 2
-    assert option.subtotal == 2 * round(base * 1.15)
-    assert option.discount and option.discount.amount == round(option.subtotal * 0.1)
-    assert option.total == option.subtotal - option.discount.amount
+    assert [n.price for n in option.rooms[0].nightly_prices] == [
+        compute_daily_price(base, friday),
+        compute_daily_price(base, friday + timedelta(days=1)),
+    ]
+    assert option.subtotal == sum(n.price for n in option.rooms[0].nightly_prices)
+    exp_discount, exp_total = apply_long_stay_discount(option.subtotal, 2)
+    assert option.discount and option.discount.amount == exp_discount
+    assert option.total == exp_total
 
 
 def test_floor_alternative_and_protected_constraints(env):
@@ -106,11 +111,11 @@ def test_floor_alternative_and_protected_constraints(env):
         a for a in q.alternative_suggestions if {r.room_id for r in a.rooms} == {"304", "305"}
     )
     assert "floor" in alt.relaxed and "15元" in alt.explanation and alt.price_delta < 0
-    old_subtotal = 4 * round(605 * 1.15)
-    new_subtotal = 4 * round(590 * 1.15)
-    assert alt.price_delta == (new_subtotal - round(new_subtotal * 0.1)) - (
-        old_subtotal - round(old_subtotal * 0.1)
-    )
+    old_subtotal = 4 * compute_daily_price(605, friday)
+    new_subtotal = 4 * compute_daily_price(590, friday)
+    _, old_total = apply_long_stay_discount(old_subtotal, 2)
+    _, new_total = apply_long_stay_discount(new_subtotal, 2)
+    assert alt.price_delta == new_total - old_total
     assert all(r.is_non_smoking for a in q.alternative_suggestions for r in a.rooms)
     assert all(a.max_occupancy.adults >= 4 for a in q.alternative_suggestions)
     error(ErrorCode.OCCUPANCY_EXCEEDED, quote, engine, friday, adults=5)
@@ -254,7 +259,7 @@ def test_extra_bed_validation_and_candidate_selection(env):
     option = q.exact_matches[0]
     assert option.extra_bed_needed and option.extra_bed_fee_per_night == 150
     assert option.subtotal == sum(n.price for n in option.rooms[0].nightly_prices) + 150
-    assert option.max_occupancy.adults == 2
+    assert option.max_occupancy.adults == 3
     error(ErrorCode.INVALID_PARAM, quote, engine, day, room_type="不存在")
     error(ErrorCode.INVALID_PARAM, quote, engine, day, rooms_needed=6)
     error(ErrorCode.OUT_OF_BOOKING_WINDOW, quote, engine, day + timedelta(days=40))
@@ -291,3 +296,80 @@ def test_pending_cancel_and_maintenance(env):
     )
     engine.set_room_maintenance(room, day.isoformat(), False)
     assert engine.list_orders()[0].order_status == "CANCELLED"
+
+
+def test_exact_half_up_rounding_and_rolling_window_and_idempotency(env):
+    engine, clock, db = env
+
+    # Blocker #5: Exact Decimal ROUND_HALF_UP (650 * 1.15 = 747.5 -> 748; 2095 * 0.90 = 1885.5 -> 1886)
+    friday = next_weekday(clock.today(), 4)
+    assert compute_daily_price(650, friday) == 748
+    disc, total = apply_long_stay_discount(2095, 3)
+    assert total == 1886 and disc == 209
+
+    # Blocker #7: Advance 3 days, query day+30 for 14 nights -> rolling inventory window fills missing dates
+    clock.advance(days=3)
+    far_in = clock.today() + timedelta(days=30)
+    far_out = far_in + timedelta(days=14)
+    q_far = engine.check_availability_and_quote(
+        QuoteRequest(check_in=far_in.isoformat(), check_out=far_out.isoformat()),
+        CTX,
+    )
+    assert q_far.nights == 14
+    with db.read_conn() as conn:
+        cnt = conn.execute(
+            "SELECT COUNT(*) FROM daily_room_status WHERE date=?",
+            ((far_out - timedelta(days=1)).isoformat(),),
+        ).fetchone()[0]
+    assert cnt == 42
+
+    # Blocker #8: Idempotency key scoped by guest_phone + normalized fingerprint
+    day = clock.today() + timedelta(days=2)
+    q = quote(engine, day, room_type="KING")
+    first_card = book(engine, q, phone="13800138000", idempotency_key="scoped-key-1")
+    assert book(engine, q, phone="13800138000", idempotency_key="scoped-key-1").order_id == first_card.order_id
+    # Same key with a different phone must NOT leak first_card!
+    error(
+        ErrorCode.INVALID_PARAM,
+        book,
+        engine,
+        q,
+        phone="13900139000",
+        idempotency_key="scoped-key-1",
+    )
+
+    # Blocker #6: Crossing 15-minute hold expiry commits EXPIRED and releases room even on confirm_payment
+    hold_card = book(engine, quote(engine, day + timedelta(days=1), room_type="KING"))
+    pay_tok = token(hold_card)
+    clock.advance(minutes=15, seconds=1)
+    error(ErrorCode.CANCEL_NOT_ALLOWED, engine.confirm_payment, hold_card.order_id, pay_tok, CTX)
+    with db.read_conn() as conn:
+        st = conn.execute(
+            "SELECT order_status FROM reservations WHERE order_id=?", (hold_card.order_id,)
+        ).fetchone()[0]
+        rm_st = conn.execute(
+            "SELECT status FROM daily_room_status WHERE room_id=? AND date=?",
+            (hold_card.assigned_rooms[0].room_id, hold_card.check_in),
+        ).fetchone()[0]
+    assert st == "EXPIRED" and rm_st == "AVAILABLE"
+
+    # Blocker #8b: Concurrent direct booking retry with same idempotency_key on last available room
+    only_day = clock.today() + timedelta(days=6)
+    with db.write_tx() as conn:
+        conn.execute("UPDATE daily_room_status SET status='BOOKED' WHERE date=?", (only_day.isoformat(),))
+        conn.execute(
+            "UPDATE daily_room_status SET status='AVAILABLE' WHERE room_id='505' AND date=?",
+            (only_day.isoformat(),),
+        )
+    direct_req = CreateReservationRequest(
+        check_in=only_day.isoformat(),
+        check_out=(only_day + timedelta(days=1)).isoformat(),
+        room_type="KING",
+        rooms_count=1,
+        guest_name="王五",
+        guest_phone="13700137000",
+        idempotency_key="direct-retry-505",
+    )
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        cards = list(pool.map(lambda _: engine.create_reservation(direct_req, CTX), range(5)))
+    assert len({c.order_id for c in cards}) == 1

@@ -1,4 +1,4 @@
-"""Shared protocol helpers: RequestContext extraction, base URL resolution, and rate limiting."""
+"""Shared protocol helpers: RequestContext extraction, trusted-proxy IP, base URL & rate limiting."""
 
 from __future__ import annotations
 
@@ -7,9 +7,10 @@ import threading
 import time
 import uuid
 from collections import deque
+from collections.abc import Iterable
 from urllib.parse import parse_qs, urlparse
 
-from fastapi import Request
+from starlette.requests import Request
 
 from app.clock import Clock
 from app.config import Settings
@@ -17,15 +18,21 @@ from app.domain.contracts import ErrorCode, HotelError, RequestContext
 from app.domain.telemetry import resolve_fallback_session_id
 
 SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9.\-:\[\]]+$")
+DEFAULT_TRUSTED_PROXIES: tuple[str, ...] = ("127.0.0.1", "::1")
 
 
-def extract_client_ip(request: Request) -> str:
-    forwarded = request.headers.get("cf-connecting-ip") or request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    if request.client:
-        return request.client.host
-    return "127.0.0.1"
+def extract_client_ip(
+    request: Request,
+    trusted_proxies: Iterable[str] = DEFAULT_TRUSTED_PROXIES,
+) -> str:
+    peer_ip = request.client.host if request.client else "127.0.0.1"
+    if peer_ip in set(trusted_proxies):
+        forwarded = request.headers.get("cf-connecting-ip") or request.headers.get("x-forwarded-for")
+        if forwarded:
+            candidate = forwarded.split(",")[0].strip()
+            if candidate:
+                return candidate
+    return peer_ip
 
 
 def extract_channel_src(request: Request) -> str | None:
@@ -62,8 +69,13 @@ def resolve_public_base_url(request: Request, settings: Settings) -> str:
     return configured
 
 
-def build_rest_context(request: Request, clock: Clock, protocol: str = "REST") -> RequestContext:
-    ip = extract_client_ip(request)
+def build_rest_context(
+    request: Request,
+    clock: Clock,
+    protocol: str = "REST",
+    trusted_proxies: Iterable[str] = DEFAULT_TRUSTED_PROXIES,
+) -> RequestContext:
+    ip = extract_client_ip(request, trusted_proxies)
     ua = request.headers.get("user-agent", "")
     agent_name = request.headers.get("x-agent-name") or _guess_agent_from_ua(ua)
     session_id = request.headers.get("x-session-id") or resolve_fallback_session_id(ip, ua, clock)

@@ -357,7 +357,12 @@ class HotelEngine(Protocol):
     def get_reservation_for_payment(self, order_id: str, pay_token: str) -> ReservationCard: ...
 
     def confirm_payment(
-        self, order_id: str, pay_token: str, ctx: RequestContext
+        self,
+        order_id: str,
+        pay_token: str,
+        ctx: RequestContext,
+        *,
+        expected_amount: int | None = None,
     ) -> PayResult: ...
 
     def expire_holds(self) -> int: ...
