@@ -99,7 +99,7 @@ flowchart LR
 |---|---|---|---|
 | `GET /` | 人 + Agent | 酒店介绍落地页。页面上有显眼的「**给 AI 助手的说明**」区块（可一键复制），并带 `<link rel="alternate" type="text/markdown" href="/llms.txt">`。请求头 `Accept: text/markdown` 时直接返回 llms.txt 内容 | P0 |
 | `GET /llms.txt` | Agent | **Agent 操作手册**（详见 3.3） | P0 |
-| `GET /llms-full.txt` | Agent | 完整的酒店事实（设施、政策、FAQ、房型明细） | P1 |
+| `GET /llms-full.txt` | Agent | 酒店说明（设施、政策、FAQ 与房型属性；不发布静态房态或价格） | P1 |
 | `GET /openapi.json`、`GET /docs` | Agent / 开发者 | REST 接口的 OpenAPI 3.1 规范，以及可交互的文档页 | P0 |
 | `GET /.well-known/agent-card.json` | A2A 客户端 | A2A Agent Card（`/.well-known/agent.json` 作为兼容别名） | P1 |
 | `/mcp` | MCP 客户端 | Streamable HTTP MCP 端点 | P0 |

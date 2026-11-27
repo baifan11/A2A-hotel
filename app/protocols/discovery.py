@@ -13,7 +13,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse, Response
 
 from app.clock import Clock
 from app.config import Settings
-from app.domain.catalog import HOTEL_NAME, HOTEL_PHONE, HOTEL_PROFILE, ROOMS_CATALOG
+from app.domain.catalog import HOTEL_NAME, HOTEL_PHONE, HOTEL_PROFILE
 from app.domain.contracts import FunnelStage
 from app.domain.telemetry import ObservabilityStore
 from app.protocols.context import build_rest_context, resolve_public_base_url
@@ -60,10 +60,11 @@ def build_llms_txt(base_url: str, now: datetime) -> str:
 - **坐标**：WGS84 (30.278412, 120.132815) ｜ GCJ-02 (30.276038, 120.137562)
 - **交通**：步行 4 分钟到地铁 2 号线学院路站 B 口；打车到西湖 15 分钟、杭州东站 25 分钟、萧山机场 45 分钟。
 - **四大设施**：2F 免费健身房（06:30–22:30）、B1 免费地下车库（36 车位含 8 快充，可登记预留车位）、3F 24 小时免费自助洗衣房、1F 云栖微醺大堂吧（18:00–23:30，住客 85 折）。
-- **房型与平日价**（共 42 间，全部含税和服务费）：
-  - `KING` 雅致大床房（20 间，2F–5F）：平日 ¥580–¥605/晚，含 1 份早餐，最多 2 成人 1 儿童，不可加床。
-  - `TWIN` 商务双床房（16 间，2F–6F）：平日 ¥620–¥650/晚，含 2 份早餐，最多 2 成人 1 儿童，可加床 ¥150/晚（加床后最多 3 成人）。
-  - `SUITE` 行政家庭套房（6 间，4F–6F）：平日 ¥1,205–¥1,210/晚，含 2 份早餐，最多 3 成人 2 儿童，可加床 ¥150/晚。
+- **房型档案**（仅说明房间属性，不代表当前可售房态或价格）：
+  - `KING` 雅致大床房（20 间，2F–5F）：含 1 份早餐，最多 2 成人 1 儿童，不可加床。
+  - `TWIN` 商务双床房（16 间，2F–6F）：含 2 份早餐，最多 2 成人 1 儿童，可加床 ¥150/晚（加床后最多 3 成人）。
+  - `SUITE` 行政家庭套房（6 间，4F–6F）：含 2 份早餐，最多 3 成人 2 儿童，可加床 ¥150/晚。
+- **实时房态、具体房号和当前价格**：只以 `GET/POST /api/v1/quotes` 的返回为准；本说明不缓存任何可售状态。
 - **定价与优惠**：周五晚、周六晚价格上浮 15%（四舍五入到元）；连住 2 晚及以上整单 9 折（四舍五入到元）。
 - **入住与取消**：14:00 入住、12:00 退房；待支付订单随时免费取消；已确认订单入住前一天 18:00 前免费取消，超时联系前台 `{HOTEL_PHONE}`。
 - **特殊需求**：最早 10:00 免费提前入住（视房态）、免费婴儿床、预留车位，均可写入下单 `special_requests`。不可携带宠物。
@@ -118,7 +119,7 @@ curl -s -X POST "{base_url}/api/v1/concierge/messages" \\
 ```
 
 - 完整 OpenAPI 3.1 规范：`{base_url}/openapi.json`（文档页 `{base_url}/docs`）
-- 更完整的房间明细与 FAQ：`{base_url}/llms-full.txt`
+- 酒店 FAQ 与房型接入说明：`{base_url}/llms-full.txt`
 
 ### 方式 B：添加 MCP 连接器（推荐用于 WorkBuddy 长期接入）
 获取配置：`{base_url}/connect/workbuddy`
@@ -153,20 +154,11 @@ def build_llms_full_txt(base_url: str, now: datetime) -> str:
     base = build_llms_txt(base_url, now)
     room_lines = [
         "",
-        "## 42 间客房完整明细",
-        "| 房号 | 房型 | 楼层 | 朝向 | 禁烟 | 平日价(元) | 含早 | 最多入住 | 可加床 | 特色 |",
-        "|---|---|---|---|---|---|---|---|---|---|",
+        "## 实时房态与价格",
+        "本说明只维护房型属性、设施和政策，不发布静态房号库存、每日价格或可售状态。",
+        f"查询指定日期时，请调用 `GET/POST {base_url}/api/v1/quotes`；返回中的 `exact_matches` 是当时可售的具体房号组合与含税总价，`alternative_suggestions` 是放宽条件后的可选方案。",
+        "房态会随订单锁定、支付和取消实时变化；任何文本缓存、模型记忆或历史对话都不能代替报价接口的即时结果。",
     ]
-    for r in ROOMS_CATALOG:
-        facing = "临街" if r.is_street_facing else "安静"
-        smoke = "禁烟" if r.is_non_smoking else "可吸烟"
-        eb = "是" if r.extra_bed_allowed else "否"
-        occ = f"{r.max_occupancy.adults}大{r.max_occupancy.children}小"
-        room_lines.append(
-            f"| {r.room_id} | {r.room_type_name}({r.room_type.value}) | {r.floor}F | "
-            f"{facing} | {smoke} | {r.base_price} | {r.breakfast_included} | {occ} | "
-            f"{eb} | {'、'.join(r.features)} |"
-        )
     faq_lines = ["", "## 常见问答（FAQ）"]
     for item in HOTEL_PROFILE["faq"]:
         faq_lines.append(f"- **Q：{item['q']}**\n  A：{item['a']}")
@@ -227,7 +219,7 @@ def create_discovery_router(
             ctx=ctx,
             capability="discovery_llms_full",
             request_payload={"path": "/llms-full.txt"},
-            response_summary="返回完整酒店事实 llms-full.txt",
+            response_summary="返回酒店说明与 FAQ llms-full.txt",
             status="ok",
             error_code=None,
             latency_ms=1,

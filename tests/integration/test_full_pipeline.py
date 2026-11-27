@@ -141,7 +141,11 @@ async def test_discovery_openapi_and_skill_bundle(tmp_path: Path) -> None:
 
             # /llms-full.txt & /connect/workbuddy
             r_full = await client.get("/llms-full.txt")
-            assert r_full.status_code == 200 and "606" in r_full.text
+            assert r_full.status_code == 200
+            assert "## 42 间客房完整明细" not in r_full.text
+            assert "| 606 |" not in r_full.text
+            assert "实时房态与价格" in r_full.text
+            assert "/api/v1/quotes" in r_full.text
             r_wb = await client.get("/connect/workbuddy")
             assert r_wb.status_code == 200
             wb = r_wb.json()
