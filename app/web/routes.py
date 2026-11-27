@@ -9,6 +9,7 @@ import io
 import json
 import re
 import secrets
+import unicodedata
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -81,8 +82,9 @@ ORDER_STATUS_LABELS = {
 WEEKDAY_LABELS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
 PHONE_IN_TEXT_RE = re.compile(
-    r"(?<!\d)(?:\+?86[-\s]?)?(1[3-9]\d(?:[-\s]?\d){8})(?!\d)"
+    r"(?<!\d)\(?(?:\+?86[\s.\-()/]*)?(1[3-9](?:[\s.\-()/]*\d){9})\)?(?!\d)"
 )
+NAME_SEPARATOR_CLASS = r"[\s·•.\-_/]*"
 
 
 def _make_qr_svg(url: str) -> str:
@@ -127,17 +129,19 @@ def _mask_guest_name(name: str) -> str:
 
 
 def _redact_special_request(text: str, guest_name: str, guest_phone: str) -> str:
-    redacted = text
-    name_chars = [re.escape(char) for char in guest_name.strip() if not char.isspace()]
+    redacted = unicodedata.normalize("NFKC", text)
+    normalized_name = unicodedata.normalize("NFKC", guest_name)
+    name_chars = [re.escape(char) for char in normalized_name if char.isalnum()]
     if name_chars:
         redacted = re.sub(
-            r"\s*".join(name_chars),
-            _mask_guest_name(guest_name),
+            NAME_SEPARATOR_CLASS.join(name_chars),
+            _mask_guest_name(normalized_name),
             redacted,
             flags=re.IGNORECASE,
         )
     if guest_phone:
-        redacted = redacted.replace(guest_phone, mask_phone(guest_phone))
+        normalized_phone = unicodedata.normalize("NFKC", guest_phone)
+        redacted = redacted.replace(normalized_phone, mask_phone(normalized_phone))
 
     def mask_match(match: re.Match[str]) -> str:
         digits = re.sub(r"\D", "", match.group(1))
