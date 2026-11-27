@@ -80,6 +80,10 @@ ORDER_STATUS_LABELS = {
 
 WEEKDAY_LABELS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
+PHONE_IN_TEXT_RE = re.compile(
+    r"(?<!\d)(?:\+?86[-\s]?)?(1[3-9]\d(?:[-\s]?\d){8})(?!\d)"
+)
+
 
 def _make_qr_svg(url: str) -> str:
     qr = segno.make(url, error="m")
@@ -123,13 +127,23 @@ def _mask_guest_name(name: str) -> str:
 
 
 def _redact_special_request(text: str, guest_name: str, guest_phone: str) -> str:
-    redacted = text.replace(guest_name, _mask_guest_name(guest_name)) if guest_name else text
-    redacted = redacted.replace(guest_phone, mask_phone(guest_phone)) if guest_phone else redacted
-    return re.sub(
-        r"(?<!\d)(1\d{10})(?!\d)",
-        lambda match: mask_phone(match.group(1)),
-        redacted,
-    )
+    redacted = text
+    name_chars = [re.escape(char) for char in guest_name.strip() if not char.isspace()]
+    if name_chars:
+        redacted = re.sub(
+            r"\s*".join(name_chars),
+            _mask_guest_name(guest_name),
+            redacted,
+            flags=re.IGNORECASE,
+        )
+    if guest_phone:
+        redacted = redacted.replace(guest_phone, mask_phone(guest_phone))
+
+    def mask_match(match: re.Match[str]) -> str:
+        digits = re.sub(r"\D", "", match.group(1))
+        return mask_phone(digits)
+
+    return PHONE_IN_TEXT_RE.sub(mask_match, redacted)
 
 
 def _extract_admin_token(request: Request) -> str | None:
