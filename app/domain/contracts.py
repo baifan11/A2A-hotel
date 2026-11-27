@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, get_args
 
 from pydantic import BaseModel, Field
 
@@ -36,6 +36,20 @@ class PaymentStatus(StrEnum):
     UNPAID = "UNPAID"
     PAID = "PAID"
     REFUNDED = "REFUNDED"
+
+
+HotelInfoCategory = Literal[
+    "all",
+    "location_transit",
+    "parking",
+    "gym",
+    "laundry",
+    "bar",
+    "policy",
+    "faq",
+    "room_types",
+]
+HOTEL_INFO_CATEGORIES = get_args(HotelInfoCategory)
 
 
 class FunnelStage(StrEnum):

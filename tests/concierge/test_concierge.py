@@ -9,7 +9,13 @@ import pytest
 
 from app.clock import FixedClock
 from app.concierge.agent import DeepSeekConciergeService
-from app.domain.contracts import ErrorCode, HotelEngine, HotelError, RequestContext
+from app.domain.contracts import (
+    HOTEL_INFO_CATEGORIES,
+    ErrorCode,
+    HotelEngine,
+    HotelError,
+    RequestContext,
+)
 from app.domain.db import Database
 from app.domain.telemetry import ObservabilityStore
 
@@ -183,6 +189,22 @@ async def test_tool_call_limit(setup: Any) -> None:
     assert engine.quotes == 6
     assert "上限" in result.reply
     assert len(client.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_hotel_info_schema_lists_supported_categories(setup: Any) -> None:
+    service, _, _ = setup
+    client = FakeClient([answer("您好")])
+    service.client = client
+
+    await service.ask("你好", None, CTX)
+
+    hotel_info = next(
+        tool for tool in client.requests[0]["tools"] if tool["function"]["name"] == "get_hotel_info"
+    )
+    category = hotel_info["function"]["parameters"]["properties"]["category"]
+    assert category["enum"] == list(HOTEL_INFO_CATEGORIES)
+    assert "all" in category["description"]
 
 
 @pytest.mark.asyncio

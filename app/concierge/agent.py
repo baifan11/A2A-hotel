@@ -17,6 +17,7 @@ from pydantic import BaseModel, ValidationError
 from app.clock import Clock, SystemClock
 from app.domain.catalog import search_faq
 from app.domain.contracts import (
+    HOTEL_INFO_CATEGORIES,
     ConciergeResponse,
     CreateReservationRequest,
     ErrorCode,
@@ -77,7 +78,20 @@ def _object(properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
 
 
 TOOLS = [
-    _schema("get_hotel_info", "查询酒店信息", _object({"category": {"type": "string"}}, ["category"])),
+    _schema(
+        "get_hotel_info",
+        "查询酒店信息。需要位置、设施、房型、政策等多个方面时直接使用 all，不要猜测类别。",
+        _object(
+            {
+                "category": {
+                    "type": "string",
+                    "enum": list(HOTEL_INFO_CATEGORIES),
+                    "description": "all 会一次返回酒店全量信息",
+                }
+            },
+            ["category"],
+        ),
+    ),
     _schema("check_availability_and_quote", "查询房态和官方报价", QuoteRequest.model_json_schema()),
     _schema("create_reservation", "确认后创建预订", CreateReservationRequest.model_json_schema()),
     _schema("manage_reservation", "查询或取消订单", _object({

@@ -169,6 +169,18 @@ async def test_discovery_openapi_and_skill_bundle(tmp_path: Path) -> None:
                 "/api/v1/concierge/messages",
             ):
                 assert p in oa["paths"]
+            category_schema = oa["paths"]["/api/v1/hotel"]["get"]["parameters"][0]["schema"]
+            assert category_schema["enum"] == [
+                "all",
+                "location_transit",
+                "parking",
+                "gym",
+                "laundry",
+                "bar",
+                "policy",
+                "faq",
+                "room_types",
+            ]
 
 
 @pytest.mark.asyncio
@@ -376,6 +388,20 @@ async def test_three_protocol_consistency_mcp_and_a2a(tmp_path: Path) -> None:
                 "manage_reservation",
                 "ask_concierge",
             }
+            hotel_info_tool = next(
+                t for t in tools_data["result"]["tools"] if t["name"] == "get_hotel_info"
+            )
+            assert hotel_info_tool["inputSchema"]["properties"]["category"]["enum"] == [
+                "all",
+                "location_transit",
+                "parking",
+                "gym",
+                "laundry",
+                "bar",
+                "policy",
+                "faq",
+                "room_types",
+            ]
 
             call_resp = await client.post(
                 mcp_path,

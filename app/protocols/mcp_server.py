@@ -21,6 +21,7 @@ from app.domain.contracts import (
     CreateReservationRequest,
     HotelEngine,
     HotelError,
+    HotelInfoCategory,
     HotelInfoResponse,
     QuoteRequest,
     QuoteResponse,
@@ -134,7 +135,7 @@ def build_mcp_server(
     )
     async def get_hotel_info(
         ctx: Context,
-        category: str = "all",
+        category: HotelInfoCategory = "all",
     ) -> HotelInfoResponse:
         req_ctx = _build_mcp_context(ctx, trusted_proxies)
         try:

@@ -189,6 +189,16 @@ def test_hold_expiry_and_idempotency(env):
     assert row["status"] == "AVAILABLE" and row["reservation_id"] is None
 
 
+def test_invalid_hotel_info_category_reports_supported_values(env):
+    engine, _, _ = env
+
+    exc = error(ErrorCode.INVALID_PARAM, engine.get_hotel_info, "位置", CTX)
+
+    assert "location_transit" in exc.hint
+    assert "room_types" in exc.hint
+    assert "all" in exc.hint
+
+
 def test_payment_and_token(env):
     engine, clock, db = env
     card = book(engine, quote(engine, clock.today() + timedelta(days=3)))

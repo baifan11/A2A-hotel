@@ -23,6 +23,7 @@ from app.domain.catalog import (
     normalize_room_type,
 )
 from app.domain.contracts import (
+    HOTEL_INFO_CATEGORIES,
     AlternativeOption,
     CancelResult,
     CreateReservationRequest,
@@ -154,7 +155,11 @@ class DefaultHotelEngine:
                 key = "policies" if category == "policy" else category
                 data = {category: HOTEL_PROFILE[key]}
             else:
-                raise HotelError(ErrorCode.INVALID_PARAM, "信息类别不支持。", "请检查类别后重试。")
+                raise HotelError(
+                    ErrorCode.INVALID_PARAM,
+                    "信息类别不支持。",
+                    f"可用类别：{', '.join(HOTEL_INFO_CATEGORIES)}。需要多个方面时直接使用 all。",
+                )
             response = HotelInfoResponse(
                 category=category,
                 server_date=self.clock.today().isoformat(),

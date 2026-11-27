@@ -16,6 +16,7 @@ from app.domain.contracts import (
     ConciergeService,
     CreateReservationRequest,
     HotelEngine,
+    HotelInfoCategory,
     HotelInfoResponse,
     QuoteRequest,
     QuoteResponse,
@@ -46,7 +47,7 @@ def create_rest_router(
     @router.get("/hotel", response_model=HotelInfoResponse, summary="查询酒店档案、交通、设施与政策")
     async def get_hotel_info(
         request: Request,
-        category: str = Query(
+        category: HotelInfoCategory = Query(
             default="all",
             description="分类：all / location_transit / parking / gym / laundry / bar / policy / faq / room_types",
         ),
