@@ -237,7 +237,19 @@ async def test_public_room_board_masks_guest_data_and_shows_booking_details(
             option = quote_resp.json()["exact_matches"][0]
             guest_name = "看板隐私测试"
             guest_phone = "13900001111"
-            special_requests = ["需要靠窗", "同行联系人 13800138000"]
+            special_requests = [
+                "需要靠窗",
+                "同行联系人 13800138000",
+                "备用电话 139-0000-1111",
+                "加急联系 +86 137 0000 2222",
+                "本人 看板 隐私测试",
+                "点号电话 139.0000.1111",
+                "括号电话 (139) 0000-1111",
+                "斜杠电话 139/0000/1111",
+                "双空格电话 139  0000  1111",
+                "全角电话 １３９００００１１１２",
+                "本人 看板·隐私测试",
+            ]
             order_resp = await client.post(
                 "/api/v1/reservations",
                 headers={**headers, "Idempotency-Key": "room-board-confirmed"},
@@ -313,6 +325,14 @@ async def test_public_room_board_masks_guest_data_and_shows_booking_details(
             assert "139****1111" in held_board.text
             assert "需要靠窗" in held_board.text
             assert "同行联系人 138****8000" in held_board.text
+            assert "备用电话 139****1111" in held_board.text
+            assert "加急联系 137****2222" in held_board.text
+            assert "点号电话 139****1111" in held_board.text
+            assert "括号电话 139****1111" in held_board.text
+            assert "斜杠电话 139****1111" in held_board.text
+            assert "双空格电话 139****1111" in held_board.text
+            assert "全角电话 139****1112" in held_board.text
+            assert "本人 看****试" in held_board.text
             assert "订单状态：<strong>已确认</strong>" in held_board.text
             assert "含早 1 份" in held_board.text
             assert held_order["order_id"] not in held_board.text
@@ -322,6 +342,17 @@ async def test_public_room_board_masks_guest_data_and_shows_booking_details(
             assert guest_name not in held_board.text
             assert guest_phone not in held_board.text
             assert "13800138000" not in held_board.text
+            assert "139-0000-1111" not in held_board.text
+            assert "139.0000.1111" not in held_board.text
+            assert "(139) 0000-1111" not in held_board.text
+            assert "139/0000/1111" not in held_board.text
+            assert "139  0000  1111" not in held_board.text
+            assert "１３９００００１１１２" not in held_board.text
+            assert "137 0000 2222" not in held_board.text
+            assert "13900001111" not in held_board.text
+            assert "13700002222" not in held_board.text
+            assert "看板 隐私测试" not in held_board.text
+            assert "看板·隐私测试" not in held_board.text
             assert pay_token not in held_board.text
 
 

@@ -9,6 +9,7 @@ import io
 import json
 import re
 import secrets
+import unicodedata
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -80,6 +81,11 @@ ORDER_STATUS_LABELS = {
 
 WEEKDAY_LABELS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
+PHONE_IN_TEXT_RE = re.compile(
+    r"(?<!\d)\(?(?:\+?86[\s.\-()/]*)?(1[3-9](?:[\s.\-()/]*\d){9})\)?(?!\d)"
+)
+NAME_SEPARATOR_CLASS = r"[\s·•.\-_/]*"
+
 
 def _make_qr_svg(url: str) -> str:
     qr = segno.make(url, error="m")
@@ -123,13 +129,25 @@ def _mask_guest_name(name: str) -> str:
 
 
 def _redact_special_request(text: str, guest_name: str, guest_phone: str) -> str:
-    redacted = text.replace(guest_name, _mask_guest_name(guest_name)) if guest_name else text
-    redacted = redacted.replace(guest_phone, mask_phone(guest_phone)) if guest_phone else redacted
-    return re.sub(
-        r"(?<!\d)(1\d{10})(?!\d)",
-        lambda match: mask_phone(match.group(1)),
-        redacted,
-    )
+    redacted = unicodedata.normalize("NFKC", text)
+    normalized_name = unicodedata.normalize("NFKC", guest_name)
+    name_chars = [re.escape(char) for char in normalized_name if char.isalnum()]
+    if name_chars:
+        redacted = re.sub(
+            NAME_SEPARATOR_CLASS.join(name_chars),
+            _mask_guest_name(normalized_name),
+            redacted,
+            flags=re.IGNORECASE,
+        )
+    if guest_phone:
+        normalized_phone = unicodedata.normalize("NFKC", guest_phone)
+        redacted = redacted.replace(normalized_phone, mask_phone(normalized_phone))
+
+    def mask_match(match: re.Match[str]) -> str:
+        digits = re.sub(r"\D", "", match.group(1))
+        return mask_phone(digits)
+
+    return PHONE_IN_TEXT_RE.sub(mask_match, redacted)
 
 
 def _extract_admin_token(request: Request) -> str | None:
