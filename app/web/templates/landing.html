@@ -87,6 +87,22 @@
     }
     .mini h3 { margin: 0 0 4px; font-size: 0.98rem; }
     .mini p { margin: 0; font-size: 0.88rem; color: var(--muted); }
+    .access-guide {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 10px;
+      margin: 14px 0 18px;
+    }
+    .access-guide article {
+      background: #fcfbf8;
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--accent);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .access-guide strong { display: block; margin-bottom: 3px; font-size: 0.94rem; }
+    .access-guide span { color: var(--accent); font-size: 0.9rem; font-weight: 600; }
+    .access-guide p { margin: 3px 0 0; color: var(--muted); font-size: 0.86rem; }
     .qr-row { display: flex; flex-wrap: wrap; gap: 18px; align-items: center; }
     .qr-box { background: #fff; padding: 10px; border: 1px solid var(--border); border-radius: 10px; }
     .links { display: flex; flex-wrap: wrap; gap: 8px 14px; font-size: 0.9rem; }
@@ -146,6 +162,23 @@
           <p style="margin-top:0;color:var(--muted);font-size:0.9rem;">
             支持零配置 HTTP、MCP（Streamable HTTP / SSE）、A2A 及 Skill 包直连。服务日期：{{ server_date }}（Asia/Shanghai）。
           </p>
+          <div class="access-guide" aria-label="接入方式选择建议">
+            <article>
+              <strong>一次性使用</strong>
+              <span>推荐 REST</span>
+              <p>适合临时脚本、单次对接或不需要长期保存连接配置的场景。</p>
+            </article>
+            <article>
+              <strong>长期持续使用</strong>
+              <span>推荐 MCP</span>
+              <p>适合 WorkBuddy 等支持连接器的 AI 助手，配置一次后持续调用。</p>
+            </article>
+            <article>
+              <strong>已支持 A2A 协议</strong>
+              <span>直接使用 A2A</span>
+              <p>适合其他 AI Agent 或行程系统通过标准协议直接协作。</p>
+            </article>
+          </div>
           <div class="links">
             <a href="/llms.txt">AI 操作手册 (/llms.txt)</a>
             <a href="/llms-full.txt">酒店说明 (/llms-full.txt)</a>

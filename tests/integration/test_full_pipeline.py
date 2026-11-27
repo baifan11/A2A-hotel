@@ -125,6 +125,9 @@ async def test_discovery_openapi_and_skill_bundle(tmp_path: Path) -> None:
             assert "云栖精品设计酒店" in r.text
             assert 'rel="alternate" type="text/markdown" href="/llms.txt"' in r.text
             assert '"@type": "Hotel"' in r.text
+            assert "一次性使用" in r.text and "推荐 REST" in r.text
+            assert "长期持续使用" in r.text and "推荐 MCP" in r.text
+            assert "已支持 A2A 协议" in r.text and "直接使用 A2A" in r.text
 
             # Markdown content negotiation on /
             r_md = await client.get("/", headers={"Accept": "text/markdown"})
