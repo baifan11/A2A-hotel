@@ -7,9 +7,10 @@ import hashlib
 import hmac
 import io
 import json
+import re
 import secrets
 from collections.abc import AsyncIterator
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +29,7 @@ from starlette.responses import StreamingResponse
 
 from app.clock import Clock
 from app.config import Settings
-from app.domain.catalog import HOTEL_NAME, HOTEL_PHONE, HOTEL_PROFILE
+from app.domain.catalog import HOTEL_NAME, HOTEL_PHONE, HOTEL_PROFILE, ROOMS_BY_ID
 from app.domain.contracts import (
     ErrorCode,
     FunnelStage,
@@ -36,6 +37,8 @@ from app.domain.contracts import (
     HotelError,
     OrderStatus,
     RequestContext,
+    RoomStatus,
+    mask_phone,
 )
 from app.domain.db import Database
 from app.domain.telemetry import ObservabilityStore
@@ -54,6 +57,29 @@ TEMPLATES = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 PAY_SESSION_COOKIE = "yunqi_pay_session"
 ADMIN_SESSION_COOKIE = "yunqi_admin_token"
 
+ROOM_STATUS_LABELS = {
+    RoomStatus.AVAILABLE: "可售",
+    RoomStatus.HELD: "锁定待支付",
+    RoomStatus.BOOKED: "已售",
+    RoomStatus.MAINTENANCE: "维修停售",
+}
+
+ROOM_STATUS_CLASSES = {
+    RoomStatus.AVAILABLE: "available",
+    RoomStatus.HELD: "held",
+    RoomStatus.BOOKED: "booked",
+    RoomStatus.MAINTENANCE: "maintenance",
+}
+
+ORDER_STATUS_LABELS = {
+    OrderStatus.PENDING_PAYMENT: "待支付",
+    OrderStatus.CONFIRMED: "已确认",
+    OrderStatus.CANCELLED: "已取消",
+    OrderStatus.EXPIRED: "已过期",
+}
+
+WEEKDAY_LABELS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+
 
 def _make_qr_svg(url: str) -> str:
     qr = segno.make(url, error="m")
@@ -69,6 +95,41 @@ def _is_https_request(request: Request) -> bool:
 
 def _hash_secret(val: str) -> str:
     return hashlib.sha256(val.encode("utf-8")).hexdigest()
+
+
+def _format_hold_remaining(held_until: str | None, now: datetime) -> str | None:
+    if not held_until:
+        return None
+    try:
+        deadline = datetime.fromisoformat(held_until)
+    except ValueError:
+        return None
+    if deadline.tzinfo is None:
+        deadline = deadline.replace(tzinfo=now.tzinfo)
+    remaining_seconds = max(0, int((deadline - now).total_seconds()))
+    minutes, seconds = divmod(remaining_seconds, 60)
+    return f"{minutes:02d}:{seconds:02d}"
+
+
+def _mask_guest_name(name: str) -> str:
+    cleaned = name.strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) == 1:
+        return "*"
+    if len(cleaned) == 2:
+        return f"{cleaned[0]}*"
+    return f"{cleaned[0]}{'*' * (len(cleaned) - 2)}{cleaned[-1]}"
+
+
+def _redact_special_request(text: str, guest_name: str, guest_phone: str) -> str:
+    redacted = text.replace(guest_name, _mask_guest_name(guest_name)) if guest_name else text
+    redacted = redacted.replace(guest_phone, mask_phone(guest_phone)) if guest_phone else redacted
+    return re.sub(
+        r"(?<!\d)(1\d{10})(?!\d)",
+        lambda match: mask_phone(match.group(1)),
+        redacted,
+    )
 
 
 def _extract_admin_token(request: Request) -> str | None:
@@ -224,6 +285,130 @@ def create_web_router(
                 "server_date": clock.today().isoformat(),
             },
         )
+
+    @router.get("/rooms", response_class=HTMLResponse)
+    async def rooms_page(
+        request: Request,
+        target_date: str | None = Query(default=None, alias="date"),
+    ) -> Response:
+        today = clock.today()
+        error_message = ""
+        status_code = 200
+        selected_day = today
+
+        if target_date:
+            try:
+                selected_day = datetime.fromisoformat(target_date).date()
+            except ValueError:
+                error_message = "日期格式不正确，请使用 YYYY-MM-DD。"
+                status_code = 400
+
+        room_matrix = await asyncio.to_thread(
+            engine.get_room_matrix, selected_day.isoformat()
+        )
+        reservation_ids = list(
+            dict.fromkeys(
+                room.reservation_id
+                for room in room_matrix
+                if room.reservation_id
+                and room.status in (RoomStatus.HELD, RoomStatus.BOOKED)
+            )
+        )
+        reservations_by_id = {}
+        if reservation_ids:
+            placeholders = ",".join("?" for _ in reservation_ids)
+            with db.read_conn() as conn:
+                rows = conn.execute(
+                    "SELECT order_id, guest_name, guest_phone, special_requests_json, order_status "
+                    f"FROM reservations WHERE order_id IN ({placeholders})",
+                    reservation_ids,
+                ).fetchall()
+            reservations_by_id = {str(row["order_id"]): row for row in rows}
+
+        server_now = clock.now()
+        status_counts = {status: 0 for status in RoomStatus}
+        rooms_by_floor: dict[int, list[dict[str, Any]]] = {}
+
+        for room in room_matrix:
+            status_counts[room.status] += 1
+            reservation = reservations_by_id.get(room.reservation_id or "")
+            guest_name = str(reservation["guest_name"]) if reservation is not None else ""
+            guest_phone = str(reservation["guest_phone"]) if reservation is not None else ""
+            special_requests = []
+            if reservation is not None:
+                special_requests = [
+                    _redact_special_request(str(request_text), guest_name, guest_phone)
+                    for request_text in json.loads(reservation["special_requests_json"])
+                ]
+            hold_text = (
+                _format_hold_remaining(room.held_until, server_now)
+                if room.status == RoomStatus.HELD
+                else None
+            )
+            rooms_by_floor.setdefault(room.floor, []).append(
+                {
+                    "room_id": room.room_id,
+                    "room_type_name": room.room_type_name,
+                    "is_street_facing": room.is_street_facing,
+                    "is_non_smoking": room.is_non_smoking,
+                    "daily_price": room.daily_price,
+                    "status": room.status.value,
+                    "status_class": ROOM_STATUS_CLASSES[room.status],
+                    "status_label": ROOM_STATUS_LABELS[room.status],
+                    "held_until": room.held_until if room.status == RoomStatus.HELD else None,
+                    "hold_text": hold_text,
+                    "breakfast_included": ROOMS_BY_ID[room.room_id].breakfast_included,
+                    "has_order_details": reservation is not None,
+                    "guest_name": _mask_guest_name(guest_name),
+                    "guest_phone": mask_phone(guest_phone) if guest_phone else "",
+                    "special_requests": special_requests,
+                    "order_status": (
+                        str(reservation["order_status"]) if reservation is not None else ""
+                    ),
+                    "order_status_label": (
+                        ORDER_STATUS_LABELS[OrderStatus(reservation["order_status"])]
+                        if reservation is not None
+                        else ""
+                    ),
+                }
+            )
+
+        floor_sections = [
+            {"floor": floor, "rooms": rooms_by_floor[floor]}
+            for floor in sorted(rooms_by_floor)
+        ]
+        status_summary = [
+            {
+                "status": status.value,
+                "status_class": ROOM_STATUS_CLASSES[status],
+                "label": ROOM_STATUS_LABELS[status],
+                "count": status_counts[status],
+            }
+            for status in RoomStatus
+        ]
+
+        response = TEMPLATES.TemplateResponse(
+            request=request,
+            name="rooms.html",
+            context={
+                "hotel_name": HOTEL_NAME,
+                "hotel_phone": HOTEL_PHONE,
+                "server_date": today.isoformat(),
+                "selected_date": selected_day.isoformat(),
+                "date_label": (
+                    f"{selected_day.year}年{selected_day.month}月{selected_day.day}日"
+                    f" · {WEEKDAY_LABELS[selected_day.weekday()]}"
+                ),
+                "status_summary": status_summary,
+                "floor_sections": floor_sections,
+                "room_count": len(room_matrix),
+                "error_message": error_message,
+            },
+            status_code=status_code,
+        )
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        return response
 
     @router.get("/qr.svg")
     def download_qr_svg(request: Request) -> Response:

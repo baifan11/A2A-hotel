@@ -36,6 +36,8 @@
     h1 { margin: 0 0 6px; font-size: 1.65rem; }
     .tagline { margin: 0 0 14px; color: var(--muted); }
     .meta-row { display: flex; flex-wrap: wrap; gap: 10px 18px; font-size: 0.92rem; color: var(--muted); }
+    .hero-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; margin-top: 16px; }
+    .hero-actions span { color: var(--muted); font-size: 0.86rem; }
     .card {
       background: var(--surface);
       border: 1px solid var(--border);
@@ -118,6 +120,10 @@
         <span>地址：{{ hotel.address }}</span>
         <span>入住/退房：{{ hotel.check_in_time }} / {{ hotel.check_out_time }}</span>
         <span>前台：{{ hotel.contact.phone }}</span>
+      </div>
+      <div class="hero-actions">
+        <a class="btn" href="/rooms">查看房间预订情况</a>
+        <span>查看 2F–6F 全部 {{ hotel.total_rooms }} 间房的实时状态与价格</span>
       </div>
     </section>
 

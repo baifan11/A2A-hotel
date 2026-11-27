@@ -191,6 +191,141 @@ async def test_discovery_openapi_and_skill_bundle(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_public_room_board_masks_guest_data_and_shows_booking_details(
+    tmp_path: Path,
+) -> None:
+    app, clock = _build_test_app(tmp_path)
+    today = clock.today().isoformat()
+    tomorrow = (clock.today() + timedelta(days=1)).isoformat()
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            landing = await client.get("/")
+            assert landing.status_code == 200
+            assert 'href="/rooms"' in landing.text
+            assert "查看房间预订情况" in landing.text
+
+            initial_board = await client.get("/rooms")
+            assert initial_board.status_code == 200
+            assert f'value="{today}"' in initial_board.text
+            assert initial_board.text.count("data-room-id=") == 42
+            assert "共 42 间客房（2F–6F）" in initial_board.text
+            for status_text in ("可售", "锁定待支付", "已售", "维修停售"):
+                assert status_text in initial_board.text
+
+            selected_board = await client.get(f"/rooms?date={tomorrow}")
+            assert selected_board.status_code == 200
+            assert f'value="{tomorrow}"' in selected_board.text
+            assert selected_board.text.count("data-room-id=") == 42
+
+            headers = {
+                "X-Agent-Name": "RoomBoardTest",
+                "X-Session-Id": "room-board-hold",
+            }
+            quote_resp = await client.get(
+                "/api/v1/quotes",
+                params={
+                    "check_in": today,
+                    "check_out": tomorrow,
+                    "room_type": "KING",
+                    "rooms_needed": 1,
+                },
+                headers=headers,
+            )
+            assert quote_resp.status_code == 200
+            option = quote_resp.json()["exact_matches"][0]
+            guest_name = "看板隐私测试"
+            guest_phone = "13900001111"
+            special_requests = ["需要靠窗", "同行联系人 13800138000"]
+            order_resp = await client.post(
+                "/api/v1/reservations",
+                headers={**headers, "Idempotency-Key": "room-board-confirmed"},
+                json={
+                    "quote_id": quote_resp.json()["quote_id"],
+                    "option_id": option["option_id"],
+                    "guest_name": guest_name,
+                    "guest_phone": guest_phone,
+                    "adults": 2,
+                    "children": 0,
+                    "special_requests": special_requests,
+                },
+            )
+            assert order_resp.status_code == 201
+            confirmed_order = order_resp.json()
+            pay_token = parse_qs(urlparse(confirmed_order["payment_url"]).query)["t"][0]
+            pay_view = await client.get(
+                f"/pay/{confirmed_order['order_id']}?t={pay_token}"
+            )
+            assert pay_view.status_code == 200
+            import re as _re
+
+            challenge = _re.search(
+                r'name="challenge_id"\s+value="([^"]+)"', pay_view.text
+            )
+            assert challenge
+            pay_ok = await client.post(
+                f"/pay/{confirmed_order['order_id']}/confirm",
+                data={
+                    "t": pay_token,
+                    "challenge_id": challenge.group(1),
+                    "confirm_amount": str(confirmed_order["total_amount"]),
+                    "human_confirmed": "yes",
+                },
+            )
+            assert pay_ok.status_code == 200
+
+            second_quote = await client.get(
+                "/api/v1/quotes",
+                params={
+                    "check_in": today,
+                    "check_out": tomorrow,
+                    "room_type": "KING",
+                    "rooms_needed": 1,
+                },
+                headers=headers,
+            )
+            assert second_quote.status_code == 200
+            second_option = second_quote.json()["exact_matches"][0]
+            second_order_resp = await client.post(
+                "/api/v1/reservations",
+                headers={**headers, "Idempotency-Key": "room-board-hold"},
+                json={
+                    "quote_id": second_quote.json()["quote_id"],
+                    "option_id": second_option["option_id"],
+                    "guest_name": "锁定测试住客",
+                    "guest_phone": "13700002222",
+                    "adults": 2,
+                    "children": 0,
+                },
+            )
+            assert second_order_resp.status_code == 201
+            held_order = second_order_resp.json()
+
+            held_board = await client.get("/rooms")
+            assert held_board.status_code == 200
+            assert held_board.text.count("data-room-id=") == 42
+            for room_status in ("AVAILABLE", "HELD", "BOOKED", "MAINTENANCE"):
+                assert f'data-status="{room_status}"' in held_board.text
+            assert "data-hold-deadline=" in held_board.text
+            assert "剩余 " in held_board.text
+            assert "入住人 看****试" in held_board.text
+            assert "139****1111" in held_board.text
+            assert "需要靠窗" in held_board.text
+            assert "同行联系人 138****8000" in held_board.text
+            assert "订单状态：<strong>已确认</strong>" in held_board.text
+            assert "含早 1 份" in held_board.text
+            assert held_order["order_id"] not in held_board.text
+            assert held_order["payment_url"] not in held_board.text
+            assert confirmed_order["order_id"] not in held_board.text
+            assert confirmed_order["payment_url"] not in held_board.text
+            assert guest_name not in held_board.text
+            assert guest_phone not in held_board.text
+            assert "13800138000" not in held_board.text
+            assert pay_token not in held_board.text
+
+
+@pytest.mark.asyncio
 async def test_rest_end_to_end_booking_pay_cancel_and_dashboard(tmp_path: Path) -> None:
     app, clock = _build_test_app(tmp_path)
     async with app.router.lifespan_context(app):
